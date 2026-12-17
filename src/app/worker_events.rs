@@ -112,7 +112,7 @@ impl App {
             AcpEvent::ConfigUpdated(opts) => {
                 self.on_worker_config_updated(&slot_key, is_fg, opts);
             }
-            AcpEvent::QuotaUsageUpdated(_) => {}
+            AcpEvent::QuotaUsageUpdated(_) | AcpEvent::UpdateAvailable { .. } => {}
             AcpEvent::Error(msg) => {
                 self.on_worker_error(&slot_key, is_fg, msg);
             }

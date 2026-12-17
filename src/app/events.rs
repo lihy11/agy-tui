@@ -198,6 +198,14 @@ impl App {
                 }
                 self.on_wechat_quota_updated();
             }
+            AcpEvent::UpdateAvailable { latest_version } => {
+                let msg = format!(
+                    "发现新版本 {latest_version}（当前 v{}），退出后可运行 `agy-tui update` 一键更新",
+                    env!("CARGO_PKG_VERSION")
+                );
+                self.transcript.push_notice(msg.clone(), false);
+                self.toast(msg, false);
+            }
             AcpEvent::Error(msg) => {
                 if self.active_backend_id == 0 {
                     self.connecting = false;

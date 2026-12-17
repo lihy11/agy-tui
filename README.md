@@ -96,6 +96,7 @@ agy-tui --demo
 
 ### 顶层子命令
 
+- `agy-tui update [--check] [--force]`：自动检查 GitHub Releases 最新版本，下载当前系统/架构安装包并原地更新可执行文件。
 - `agy-tui worker <spawn|send|wait|backends|merge|list|status|cancel|close>`：供运行中的 Agent 编排并行 Worker 会话。
 - `agy-tui wechat <login|send-file|send-text|status|daemon>`：微信扫码登录、消息/媒体发送与守护进程管理。
 

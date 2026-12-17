@@ -324,6 +324,9 @@ pub enum AcpEvent {
     },
     ConfigUpdated(Vec<ConfigOption>),
     QuotaUsageUpdated(Result<Vec<QuotaBucket>, String>),
+    UpdateAvailable {
+        latest_version: String,
+    },
     Error(String),
     Disconnected(String),
 }

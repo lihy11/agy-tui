@@ -24,6 +24,7 @@ mod theme;
 mod todo;
 mod transcript;
 mod ui;
+mod update;
 mod wechat;
 mod worker;
 
@@ -57,6 +58,8 @@ use crate::worker::{WorkerControlCall, cli::WorkerCliArgs, server::WorkerControl
 
 #[derive(Subcommand, Debug)]
 enum RootCommand {
+    /// 检查 GitHub Releases 最新版本并自动下载替换当前二进制
+    Update(update::UpdateCliArgs),
     /// 微信接入管理与发文件子命令（login / send-file / send-text / status）
     Wechat(WechatCliArgs),
     /// 供运行中的 Agent 调用的 Worker 并行会话编排子命令（spawn / send / wait / backends / merge / list / status / cancel / close）
@@ -117,9 +120,10 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    // 1. 若指定了子命令（wechat / worker），执行一次性 CLI 操作后直接退出，不进入 TUI 备用屏
+    // 1. 若指定了子命令（update / wechat / worker），执行一次性 CLI 操作后直接退出，不进入 TUI 备用屏
     if let Some(cmd) = cli.command {
         return match cmd {
+            RootCommand::Update(update_args) => update::run_cli(update_args).await,
             RootCommand::Wechat(wx_args) => wechat::cli::run_cli(wx_args).await,
             RootCommand::Worker(worker_args) => worker::cli::run_cli(worker_args).await,
         };
@@ -157,6 +161,7 @@ async fn main() -> Result<()> {
     let client = if cli.demo {
         None
     } else {
+        update::spawn_startup_update_check(event_tx.clone());
         Some(AcpClient::spawn_with_env(
             program,
             args,
