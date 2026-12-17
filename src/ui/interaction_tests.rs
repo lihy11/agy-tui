@@ -45,7 +45,7 @@ fn numbered(count: usize) -> String {
         .join("\n")
 }
 
-/// 验证思考块常态保留 3 行预览、支持步进/全展且点击标题或「▴ 收起」可完全缩回 1 行。
+/// 验证流式思考块保持 3 行滚动预览（无冗余折叠按钮条），思考结束后自动折叠为 1 行并与工具调用无空行并列，点击可展开全文与收起。
 #[test]
 fn fold_marker_hover_left_right_and_reset() {
     use crate::ui::rows::InlineAction;
@@ -54,116 +54,87 @@ fn fold_marker_hover_left_right_and_reset() {
     app.transcript.append_thought(&numbered(48));
     let entry = app.transcript.entries[0].id;
     terminal.draw(|frame| app.render(frame)).unwrap();
-    let row = marker(&app, entry, FoldSection::Thought).unwrap();
     let base_x = app.last_hits.body.x;
-    // 常态：1 标题 + 1 折叠操作条 + 3 行预览 = 5 行
-    assert_eq!(app.last_hits.total_body_rows, 5);
-    let bar_text = app
-        .last_hits
-        .screen_snapshot
-        .slice_row_text(row, base_x, 80);
-    assert!(
-        bar_text.contains("前面还有 45 行")
-            && bar_text.contains("+20 行")
-            && bar_text.contains("展开全部")
-            && bar_text.contains("▴ 收起"),
-        "unexpected thought action bar: {bar_text}"
-    );
-
-    // 1. 悬停「+20 行」按钮：仅高亮前景文字，不铺设任何背景色
-    let step_btn = app.last_hits.inline_buttons[&row]
-        .1
-        .iter()
-        .find(|b| matches!(b.action, InlineAction::RevealStep { .. }))
-        .copied()
-        .expect("step button");
-    let step_col = base_x + step_btn.col_start;
-    let before_bg = terminal.backend().buffer()[(step_col, row)].bg;
-    assert!(mouse(&mut app, MouseEventKind::Moved, step_col, row));
-    assert!(matches!(
-        app.hover,
-        HoverTarget::InlineButton {
-            action: InlineAction::RevealStep {
-                section: FoldSection::Thought,
-                step: 20
-            },
-            ..
-        }
-    ));
-    terminal.draw(|frame| app.render(frame)).unwrap();
-    let cell = &terminal.backend().buffer()[(step_col, row)];
-    assert_eq!(cell.bg, before_bg, "inline fold hover must not paint background");
-    assert_ne!(cell.bg, crate::theme::palette().row_focus_bg);
-    assert_eq!(
-        cell.fg,
-        crate::theme::accent_bold()
-            .fg
-            .unwrap_or(crate::theme::palette().accent)
-    );
-
-    // 2. 点击「+20 行」两次：依次剩余 25 行、5 行；剩余 5 行时不再出现 `+20 行`
-    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), step_col, row);
-    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), step_col, row);
-    terminal.draw(|frame| app.render(frame)).unwrap();
-    // 展开后底部追加 1 行「▴ 收起」
-    assert_eq!(app.last_hits.total_body_rows, 5 + 20 + 1);
-
-    let row2 = marker(&app, entry, FoldSection::Thought).unwrap();
-    let step_btn2 = app.last_hits.inline_buttons[&row2]
-        .1
-        .iter()
-        .find(|b| matches!(b.action, InlineAction::RevealStep { .. }))
-        .copied()
-        .expect("second step button");
-    let step_col2 = base_x + step_btn2.col_start;
-    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), step_col2, row2);
-    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), step_col2, row2);
-    terminal.draw(|frame| app.render(frame)).unwrap();
-    let row3 = marker(&app, entry, FoldSection::Thought).unwrap();
-    let bar_last = app
-        .last_hits
-        .screen_snapshot
-        .slice_row_text(row3, base_x, 80);
-    assert!(
-        bar_last.contains("前面还有 5 行")
-            && bar_last.contains("展开前 5 行")
-            && !bar_last.contains("+20 行"),
-        "small remainder must not show +20 button: {bar_last}"
-    );
-
-    // 3. 右键整行一键展开全部，收起为 1 行后再次点击标题恢复常态 3 行预览（5 行），再点回 1 行
-    assert!(!mouse(
-        &mut app,
-        MouseEventKind::Down(MouseButton::Right),
-        base_x.saturating_sub(1),
-        row3
-    ));
-    assert!(mouse(
-        &mut app,
-        MouseEventKind::Down(MouseButton::Right),
-        base_x,
-        row3
-    ));
-    terminal.draw(|frame| app.render(frame)).unwrap();
+    // 1. 流式思考中：1 标题 + 3 行最新滚动预览 = 4 行，不渲染冗长的「前面还有 N 行」操作条
+    assert_eq!(app.last_hits.total_body_rows, 4);
     assert!(marker(&app, entry, FoldSection::Thought).is_none());
-    // 1 标题 + 48 正文 + 1 底部收起
-    assert_eq!(app.last_hits.total_body_rows, 50);
+    let last_preview = app
+        .last_hits
+        .screen_snapshot
+        .slice_row_text(app.last_hits.body.y + 3, base_x, 80);
+    assert!(
+        last_preview.contains("line 047"),
+        "streaming thought should roll to latest 3 lines: {last_preview}"
+    );
 
-    app.transcript.toggle_all_details(false);
+    // 2. 开始工具调用时，上一段思考自动完成并折叠为 1 行，与工具调用紧凑并列（中间无空行），新流式思考在下方独立展示 3 行滚动块
+    app.transcript.upsert_tool(
+        "call_w1".into(),
+        Some("write_file".into()),
+        Some("Writing File ../fx/edu-concept/results/report.md".into()),
+        Some("edit".into()),
+        Some("completed".into()),
+        None,
+        Some("ok".into()),
+        Vec::new(),
+    );
+    app.transcript.append_thought("streaming next step 1\nstreaming next step 2");
     terminal.draw(|frame| app.render(frame)).unwrap();
-    assert_eq!(app.last_hits.total_body_rows, 1);
+    // 第 0 行：已完成思考（1 行）
+    // 第 1 行：已完成工具（1 行，无空行紧贴，且剥离多余 File 前缀）
+    // 第 2 行：空行分隔下方活跃流式思考块
+    // 第 3..=5 行：新流式思考标题 + 2 行内容（3 行）
+    assert_eq!(app.last_hits.total_body_rows, 6);
+    let row0 = app
+        .last_hits
+        .screen_snapshot
+        .slice_row_text(app.last_hits.body.y, base_x, 80);
+    let row1 = app
+        .last_hits
+        .screen_snapshot
+        .slice_row_text(app.last_hits.body.y + 1, base_x, 80);
+    assert!(row0.contains("line 000") && row0.contains("▸"), "row0: {row0}");
+    assert!(
+        !row1.contains("File ../fx") && row1.contains("../fx/edu-concept/results/report.md"),
+        "tool title should strip redundant File prefix: {row1}"
+    );
 
+    // 3. 回合结束：底部流式思考也自动折叠为 1 行，与上方工具调用紧凑并列（共 3 行，无空行）
+    app.transcript.finish_open_thoughts();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.last_hits.total_body_rows, 3);
+
+    // 4. 点击第一条已折叠的思考标题行：直接展开全部 48 行正文 + 底部「▴ 收起」
     let header_row = app.last_hits.body_rows[0].0;
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), base_x + 2, header_row);
     mouse(&mut app, MouseEventKind::Up(MouseButton::Left), base_x + 2, header_row);
     terminal.draw(|frame| app.render(frame)).unwrap();
-    assert_eq!(app.last_hits.total_body_rows, 5);
-    assert!(marker(&app, entry, FoldSection::Thought).is_some());
+    // 展开的思考（1 标题 + 48 正文 + 1 底部收起 = 50 行）+ 1 空行 + 2 行其余折叠项 = 53 行
+    assert_eq!(app.last_hits.total_body_rows, 53);
 
-    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), base_x + 2, header_row);
-    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), base_x + 2, header_row);
+    // 5. 悬停并点击底部「▴ 收起」按钮：仅高亮前景不铺背景色，点击后重新缩回紧凑 1 行（总计 3 行）
+    let (&collapse_row, (_, buttons)) = app
+        .last_hits
+        .inline_buttons
+        .iter()
+        .find(|(_, (eid, _))| *eid == entry)
+        .expect("bottom collapse button row");
+    let collapse_btn = buttons
+        .iter()
+        .find(|b| b.action == InlineAction::CollapseEntry)
+        .copied()
+        .expect("collapse button");
+    let col_x = base_x + collapse_btn.col_start;
+    let before_bg = terminal.backend().buffer()[(col_x, collapse_row)].bg;
+    assert!(mouse(&mut app, MouseEventKind::Moved, col_x, collapse_row));
     terminal.draw(|frame| app.render(frame)).unwrap();
-    assert_eq!(app.last_hits.total_body_rows, 1);
+    let cell = &terminal.backend().buffer()[(col_x, collapse_row)];
+    assert_eq!(cell.bg, before_bg, "inline button hover must not paint background");
+
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), col_x, collapse_row);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), col_x, collapse_row);
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.last_hits.total_body_rows, 3);
 }
 
 /// 验证命令、输出、文件读取（24 行起）和不同文件的 Diff 各自保留独立展开上限与步长。

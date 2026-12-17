@@ -240,13 +240,25 @@ impl Transcript {
     }
 
     pub fn finish_open_thoughts(&mut self) {
+        let collapse_on_finish = self.default_thought_display != ThoughtDisplay::Expanded;
+        let mut collapsed_ids = Vec::new();
         for e in self.entries.iter_mut().rev() {
             if let EntryKind::Thought {
-                started, elapsed, ..
+                started,
+                elapsed,
+                display,
             } = &mut e.kind
-                && elapsed.is_none() {
-                    *elapsed = Some(started.elapsed());
+                && elapsed.is_none()
+            {
+                *elapsed = Some(started.elapsed());
+                if collapse_on_finish {
+                    *display = ThoughtDisplay::Collapsed;
+                    collapsed_ids.push(e.id);
                 }
+            }
+        }
+        for id in collapsed_ids {
+            self.reset_entry_reveals(id);
         }
     }
 
@@ -514,10 +526,18 @@ impl Transcript {
         for e in &mut self.entries {
             if e.id == id {
                 match &mut e.kind {
-                    EntryKind::Thought { display, .. } => {
-                        // 常态 3 行预览或展开态点击即完全收起为单行；单行收起态点击恢复常态 3 行预览
+                    EntryKind::Thought {
+                        elapsed, display, ..
+                    } => {
+                        // 已完成思考在「单行收起」与「全文展开」之间切换；流式思考在「单行收起」与「3 行滚动预览」之间切换
                         *display = match *display {
-                            ThoughtDisplay::Collapsed => ThoughtDisplay::Preview,
+                            ThoughtDisplay::Collapsed => {
+                                if elapsed.is_some() {
+                                    ThoughtDisplay::Expanded
+                                } else {
+                                    ThoughtDisplay::Preview
+                                }
+                            }
                             ThoughtDisplay::Preview | ThoughtDisplay::Expanded => {
                                 ThoughtDisplay::Collapsed
                             }

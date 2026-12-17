@@ -100,18 +100,9 @@ pub fn build_body(
     let mut idx = 0usize;
     while idx < entries.len() {
         if idx > 0 {
-            let need_gap = match (&entries[idx - 1].kind, &entries[idx].kind) {
-                (
-                    EntryKind::Tool {
-                        expanded: prev_exp,
-                        images: prev_imgs,
-                        image_collapsed: prev_img_col,
-                        ..
-                    },
-                    EntryKind::Tool { .. },
-                ) => *prev_exp || (!prev_imgs.is_empty() && !*prev_img_col),
-                _ => true,
-            };
+            let prev_compact = is_compact_process_entry(&entries[idx - 1], transcript);
+            let curr_compact = is_compact_process_entry(&entries[idx], transcript);
+            let need_gap = !(prev_compact && curr_compact);
             if need_gap {
                 rows.push(blank_row(entries[idx].id));
             }
@@ -505,7 +496,7 @@ fn build_thought(
         return;
     }
 
-    // 3. 常态预览末尾 3 行（支持步进展开），展开态展示完整正文
+    // 3. 流式预览态展示最新末尾 3 行滚动块（无冗余折叠按钮条）；展开态展示完整正文并在底部提供收起按钮
     let inner_w = usize::from(width.saturating_sub(2)).max(1);
     let wrapped = cache.wrap_thought(entry.id, trimmed, inner_w);
     let shown: &[String] = if is_expanded || wrapped.len() <= preview_limit {
@@ -513,24 +504,6 @@ fn build_thought(
     } else {
         &wrapped[wrapped.len() - preview_limit..]
     };
-
-    let has_top_fold = !is_expanded && wrapped.len() > preview_limit;
-    let show_bottom_collapse = is_expanded || preview_limit > 3;
-    if has_top_fold {
-        if let Some(bar) = fold::action_bar(
-            entry.id,
-            fold::ActionBarOptions {
-                fold: Some((FoldSection::Thought, wrapped.len() - preview_limit)),
-                show_full_file: false,
-                // 若底部已有收起条则顶部不再重复「▴ 收起」，消除上下双收起按钮
-                show_collapse: !show_bottom_collapse,
-                width,
-                tool_labels,
-            },
-        ) {
-            out.push(bar);
-        }
-    }
 
     for line in shown {
         out.push(RenderRow {
@@ -550,9 +523,31 @@ fn build_thought(
         });
     }
 
-    // 展开态或已步进展开超过默认 3 行时，在底部提供收起按钮（点击直接缩回单行）
-    if show_bottom_collapse {
+    // 展开态且内容超过 3 行时，在底部提供收起按钮（点击标题行或正文任意行同样可收起回单行）
+    if is_expanded && wrapped.len() > 3 {
         out.push(fold::collapse_bar(entry.id, width, tool_labels));
+    }
+}
+
+/// 判断条目是否属于已收起为单行的执行过程项（已完成并收起的思考、未展开的工具或未展开的探索组），
+/// 连续的单行过程项之间不插入空行，保持紧凑并列；底部正在生成的流式 3 行思考块则保留空行独立展示。
+fn is_compact_process_entry(entry: &Entry, transcript: &Transcript) -> bool {
+    match &entry.kind {
+        EntryKind::Thought { display, .. } => *display == ThoughtDisplay::Collapsed,
+        EntryKind::Tool {
+            name,
+            kind,
+            expanded,
+            images,
+            image_collapsed,
+            ..
+        } => {
+            !crate::transcript::is_question_tool(name, kind)
+                && !*expanded
+                && !transcript.is_read_group_expanded(entry.id)
+                && (images.is_empty() || *image_collapsed)
+        }
+        _ => false,
     }
 }
 
