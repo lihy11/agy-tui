@@ -159,6 +159,7 @@ pub struct FrameHits {
     pub body_rows: Vec<BodyRowHit>,
     pub fold_rows: HashMap<u16, (u64, FoldSection)>,
     pub read_group_rows: HashMap<u16, u64>,
+    pub turn_group_rows: HashMap<u16, u64>,
     pub inline_buttons: HashMap<u16, (u64, Vec<InlineButton>)>,
     pub total_body_rows: usize,
     pub visible_body_rows: usize,
@@ -439,6 +440,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
     let mut body_hits = Vec::new();
     let mut fold_rows = HashMap::new();
     let mut read_group_rows = HashMap::new();
+    let mut turn_group_rows = HashMap::new();
     let mut inline_buttons = HashMap::new();
     let mut row_copy_meta = HashMap::new();
     let mut render_lines = Vec::with_capacity(visible_rows);
@@ -463,6 +465,9 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
             }
             rows::RowAction::ToggleReadGroup => {
                 read_group_rows.insert(screen_y, row.entry_id);
+            }
+            rows::RowAction::ToggleTurnProcess => {
+                turn_group_rows.insert(screen_y, row.entry_id);
             }
             rows::RowAction::None | rows::RowAction::Toggle => {}
         }
@@ -695,6 +700,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         body_rows: body_hits,
         fold_rows,
         read_group_rows,
+        turn_group_rows,
         inline_buttons,
         total_body_rows: total_rows,
         visible_body_rows: visible_rows,

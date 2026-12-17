@@ -103,6 +103,7 @@ pub struct Transcript {
     fold_reveals: HashMap<(u64, FoldSection), FoldReveal>,
     full_file_reads: HashSet<u64>,
     expanded_read_groups: HashSet<u64>,
+    pub(crate) expanded_turn_groups: HashSet<u64>,
     pub(crate) question_records: HashMap<u64, QuestionRecord>,
     next_id: u64,
 }
@@ -128,6 +129,7 @@ impl Transcript {
             fold_reveals: HashMap::new(),
             full_file_reads: HashSet::new(),
             expanded_read_groups: HashSet::new(),
+            expanded_turn_groups: HashSet::new(),
             question_records: HashMap::new(),
             next_id: 1,
         }
@@ -149,6 +151,7 @@ impl Transcript {
         self.fold_reveals.clear();
         self.full_file_reads.clear();
         self.expanded_read_groups.clear();
+        self.expanded_turn_groups.clear();
         self.question_records.clear();
     }
 
@@ -524,6 +527,8 @@ impl Transcript {
         }
         if matched && !expand {
             self.reset_entry_reveals(id);
+        } else if matched && expand {
+            self.expand_turn_containing(id);
         }
         matched
     }
@@ -674,11 +679,44 @@ impl Transcript {
         true
     }
 
+    /// 判断以 `group_id` 为首条过程项的已完成轮次过程组是否已展开。
+    pub fn is_turn_group_expanded(&self, group_id: u64) -> bool {
+        self.expanded_turn_groups.contains(&group_id)
+    }
+
+    /// 切换指定已完成轮次过程组的展开/收起状态。
+    pub fn toggle_turn_group(&mut self, group_id: u64) -> bool {
+        if !self.expanded_turn_groups.remove(&group_id) {
+            self.expanded_turn_groups.insert(group_id);
+        }
+        true
+    }
+
+    /// 将包含指定条目 `target_id` 的轮次标记为过程展开态（供侧栏点击子代理或显式展开单条工具时自动展开所在轮次）。
+    pub fn expand_turn_containing(&mut self, target_id: u64) {
+        let mut turn_start = 0usize;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if matches!(e.kind, EntryKind::Assistant { done_line: Some(_) }) {
+                if self.entries[turn_start..=idx].iter().any(|x| x.id == target_id) {
+                    for item in &self.entries[turn_start..=idx] {
+                        self.expanded_turn_groups.insert(item.id);
+                    }
+                    return;
+                }
+                turn_start = idx + 1;
+            }
+        }
+    }
+
     pub fn toggle_all_details(&mut self, expand: bool) {
         self.fold_reveals.clear();
         self.full_file_reads.clear();
         self.expanded_read_groups.clear();
+        self.expanded_turn_groups.clear();
         for e in &mut self.entries {
+            if expand {
+                self.expanded_turn_groups.insert(e.id);
+            }
             match &mut e.kind {
                 EntryKind::Thought { display, .. } => {
                     *display = if expand {

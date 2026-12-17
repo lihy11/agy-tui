@@ -516,6 +516,10 @@ impl App {
                     self.toast(format!("已打开 {url}"), false);
                     return;
                 }
+                if let Some(&group_id) = self.last_hits.turn_group_rows.get(&row) {
+                    self.transcript.toggle_turn_group(group_id);
+                    return;
+                }
                 if let Some(&group_id) = self.last_hits.read_group_rows.get(&row) {
                     self.transcript.toggle_read_group(group_id);
                     return;

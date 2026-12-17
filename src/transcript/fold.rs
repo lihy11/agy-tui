@@ -149,6 +149,13 @@ impl Transcript {
         }
         rg_acc.hash(h);
 
+        self.expanded_turn_groups.len().hash(h);
+        let mut tg_acc = 0u64;
+        for id in &self.expanded_turn_groups {
+            tg_acc ^= id.wrapping_mul(0x94D0_49BB_1331_11EB);
+        }
+        tg_acc.hash(h);
+
         self.question_records.len().hash(h);
     }
 }

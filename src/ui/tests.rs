@@ -178,9 +178,39 @@ fn demo_screen_renders_cleanly_at_wide_and_narrow_sizes() {
             );
             app.picker = None;
 
-            // 4) 验证读取与编辑工具均默认折叠（显示行号范围/增删统计），展开后呈现 sai 风格预览与 Diff
+            // 4) 验证已完成轮次默认将思考与工具调用折叠为单行「✓ 过程 · ... ▸」，点击过程条展开后呈现逐条折叠工具，再点击读取行展开源码预览
             app.auto_follow = false;
             app.scroll = 0;
+            terminal.draw(|f| app.render(f)).unwrap();
+            let turn_folded_view = buffer_to_text(terminal.backend().buffer(), w, h);
+            assert!(
+                turn_folded_view.contains("✓ 过程 · ") && turn_folded_view.contains("+1 -0"),
+                "completed turn should fold process into single summary bar:\n{turn_folded_view}"
+            );
+            assert!(
+                !turn_folded_view.contains("读取 · OffToLockscreenTransitionViewModel.kt"),
+                "individual tool rows should be hidden while turn process is folded:\n{turn_folded_view}"
+            );
+
+            // 点击「✓ 过程 · ... ▸」展开本轮执行过程明细
+            let (&turn_group_y, _) = app
+                .last_hits
+                .turn_group_rows
+                .iter()
+                .next()
+                .expect("folded turn process row should register hitbox");
+            app.handle_mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: bz.x + 2,
+                row: turn_group_y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            });
+            app.handle_mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+                column: bz.x + 2,
+                row: turn_group_y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            });
             terminal.draw(|f| app.render(f)).unwrap();
             let collapsed_view = buffer_to_text(terminal.backend().buffer(), w, h);
             assert!(collapsed_view.contains("44–48"), "missing read range badge:\n{collapsed_view}");

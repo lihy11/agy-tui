@@ -24,6 +24,7 @@ mod tool_image;
 pub mod tool_labels;
 mod tool_labels_ui;
 mod tool_meta;
+mod turn_group;
 mod user_image;
 
 pub use cache::MdCache;
@@ -58,6 +59,7 @@ pub enum RowAction {
     None,
     Toggle,
     ToggleReadGroup,
+    ToggleTurnProcess,
     Fold(FoldSection),
 }
 
@@ -248,14 +250,265 @@ pub fn build_body(
     let mut inline_images = Vec::new();
 
     let entries = &transcript.entries;
+    let mut turn_start = 0usize;
+    while turn_start < entries.len() {
+        let done_pos = entries[turn_start..]
+            .iter()
+            .position(|e| matches!(e.kind, EntryKind::Assistant { done_line: Some(_) }))
+            .map(|rel| turn_start + rel);
+
+        if let Some(done_idx) = done_pos {
+            let pre_done = &entries[turn_start..done_idx];
+            let done_entry = &entries[done_idx];
+            if turn_group::should_fold_completed_turn(pre_done) {
+                let process_entries: Vec<&Entry> = pre_done
+                    .iter()
+                    .filter(|e| turn_group::is_turn_process_entry(e))
+                    .collect();
+                if let Some(&first_proc) = process_entries.first() {
+                    let group_id = first_proc.id;
+                    if !transcript.is_turn_group_expanded(group_id) {
+                        // 方案 B（整轮合并单条折叠）：
+                        // 1. 将本轮所有用户提问、中途插话（Steer）、通知与提问卡置于顶部
+                        for e in pre_done {
+                            if turn_group::is_turn_dialogue_entry(e) {
+                                build_entry_range(
+                                    transcript,
+                                    std::slice::from_ref(e),
+                                    subagents,
+                                    width,
+                                    busy,
+                                    tick,
+                                    tool_labels,
+                                    cache,
+                                    &mut rows,
+                                    &mut entry_starts,
+                                    &mut inline_images,
+                                    false,
+                                );
+                            }
+                        }
+                        // 2. 将整轮全部思考、工具调用、待办与中间过渡说明合并为最终结论正上方的唯一一条 `✓ 过程 · ... ▸`
+                        if !rows.is_empty() {
+                            rows.push(blank_row(group_id));
+                        }
+                        let proc_row_start = rows.len();
+                        for pe in &process_entries {
+                            entry_starts.insert(pe.id, proc_row_start);
+                        }
+                        turn_group::build_turn_group_row(
+                            group_id,
+                            &process_entries,
+                            false,
+                            width,
+                            tick,
+                            tool_labels,
+                            cache,
+                            &mut rows,
+                        );
+                        // 3. 紧接渲染本轮最终回复与 ▣ 结束行
+                        if !done_entry.text.trim().is_empty() || rows.is_empty() {
+                            build_entry_range(
+                                transcript,
+                                std::slice::from_ref(done_entry),
+                                subagents,
+                                width,
+                                busy,
+                                tick,
+                                tool_labels,
+                                cache,
+                                &mut rows,
+                                &mut entry_starts,
+                                &mut inline_images,
+                                false,
+                            );
+                        } else {
+                            entry_starts.insert(done_entry.id, rows.len());
+                            if let EntryKind::Assistant { done_line } = &done_entry.kind {
+                                build_assistant(
+                                    done_entry,
+                                    done_line.as_deref(),
+                                    width,
+                                    cache,
+                                    &mut rows,
+                                    &mut inline_images,
+                                );
+                            }
+                        }
+                        turn_start = done_idx + 1;
+                        continue;
+                    }
+
+                    // 已展开态：先渲染首条过程项之前的起始用户提问，再输出 `✓ 过程 · ... ▾` 控制头，
+                    // 下方按真实时间顺序展开全部过程条目与中途插话（过程项左侧带 `│ ` 导轨）。
+                    let first_proc_rel = pre_done
+                        .iter()
+                        .position(turn_group::is_turn_process_entry)
+                        .unwrap_or(0);
+                    if first_proc_rel > 0 {
+                        build_entry_range(
+                            transcript,
+                            &pre_done[..first_proc_rel],
+                            subagents,
+                            width,
+                            busy,
+                            tick,
+                            tool_labels,
+                            cache,
+                            &mut rows,
+                            &mut entry_starts,
+                            &mut inline_images,
+                            false,
+                        );
+                    }
+                    if !rows.is_empty() {
+                        rows.push(blank_row(group_id));
+                    }
+                    turn_group::build_turn_group_row(
+                        group_id,
+                        &process_entries,
+                        true,
+                        width,
+                        tick,
+                        tool_labels,
+                        cache,
+                        &mut rows,
+                    );
+                    build_entry_range(
+                        transcript,
+                        &pre_done[first_proc_rel..],
+                        subagents,
+                        width,
+                        busy,
+                        tick,
+                        tool_labels,
+                        cache,
+                        &mut rows,
+                        &mut entry_starts,
+                        &mut inline_images,
+                        true,
+                    );
+                    build_entry_range(
+                        transcript,
+                        std::slice::from_ref(done_entry),
+                        subagents,
+                        width,
+                        busy,
+                        tick,
+                        tool_labels,
+                        cache,
+                        &mut rows,
+                        &mut entry_starts,
+                        &mut inline_images,
+                        false,
+                    );
+                    turn_start = done_idx + 1;
+                    continue;
+                }
+            }
+
+            build_entry_range(
+                transcript,
+                &entries[turn_start..=done_idx],
+                subagents,
+                width,
+                busy,
+                tick,
+                tool_labels,
+                cache,
+                &mut rows,
+                &mut entry_starts,
+                &mut inline_images,
+                false,
+            );
+            turn_start = done_idx + 1;
+        } else {
+            build_entry_range(
+                transcript,
+                &entries[turn_start..],
+                subagents,
+                width,
+                busy,
+                tick,
+                tool_labels,
+                cache,
+                &mut rows,
+                &mut entry_starts,
+                &mut inline_images,
+                false,
+            );
+            break;
+        }
+    }
+
+    BuiltBody {
+        rows,
+        entry_starts,
+        inline_images,
+    }
+}
+
+/// 为展开态过程组子行统一添加左侧 `│ ` 柔和导轨，并同步右移所有链接、按钮、图片与复制偏移 2 列。
+fn prepend_process_rail(rows: &mut [RenderRow], images: &mut [BodyImageBlock]) {
+    for row in rows {
+        row.spans.insert(0, Span::styled("│ ", theme::faint()));
+        for (a, b, _) in &mut row.links {
+            *a = a.saturating_add(2);
+            *b = b.saturating_add(2);
+        }
+        for btn in &mut row.buttons {
+            btn.col_start = btn.col_start.saturating_add(2);
+            btn.col_end = btn.col_end.saturating_add(2);
+        }
+        row.copy_meta.content_left = row.copy_meta.content_left.saturating_add(2);
+    }
+    for img in images {
+        img.col_offset = img.col_offset.saturating_add(2);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_entry_range(
+    transcript: &Transcript,
+    entries: &[Entry],
+    subagents: &[crate::subagent::Agent],
+    width: u16,
+    busy: bool,
+    tick: usize,
+    tool_labels: ToolLabelStyle,
+    cache: &mut MdCache,
+    rows: &mut Vec<RenderRow>,
+    entry_starts: &mut HashMap<u64, usize>,
+    inline_images: &mut Vec<BodyImageBlock>,
+    indent_rail: bool,
+) {
     let mut idx = 0usize;
     while idx < entries.len() {
-        if idx > 0 {
+        let is_dialogue = turn_group::is_turn_dialogue_entry(&entries[idx]);
+        let use_rail = indent_rail && !is_dialogue;
+        let item_width = if use_rail {
+            width.saturating_sub(2).max(8)
+        } else {
+            width
+        };
+
+        if idx == 0 {
+            if !indent_rail && !rows.is_empty() {
+                rows.push(blank_row(entries[idx].id));
+            }
+        } else {
             let prev_compact = is_compact_process_entry(&entries[idx - 1], transcript);
             let curr_compact = is_compact_process_entry(&entries[idx], transcript);
             let need_gap = !(prev_compact && curr_compact);
             if need_gap {
-                rows.push(blank_row(entries[idx].id));
+                if use_rail && !turn_group::is_turn_dialogue_entry(&entries[idx - 1]) {
+                    let mut gap = blank_row(entries[idx].id);
+                    gap.spans.push(Span::styled("│ ", theme::faint()));
+                    gap.copy_meta.decorative = true;
+                    rows.push(gap);
+                } else {
+                    rows.push(blank_row(entries[idx].id));
+                }
             }
         }
 
@@ -270,19 +523,39 @@ pub fn build_body(
             if end - idx >= 2 {
                 let group = &entries[idx..end];
                 let group_id = group[0].id;
+                let group_row_start = rows.len();
+                let group_img_start = inline_images.len();
                 if !transcript.is_read_group_expanded(group_id) {
-                    let row_start = rows.len();
                     for e in group {
-                        entry_starts.insert(e.id, row_start);
+                        entry_starts.insert(e.id, group_row_start);
                     }
-                    read_group::build_collapsed_read_group(group, width, tick, tool_labels, &mut rows);
+                    read_group::build_collapsed_read_group(
+                        group,
+                        item_width,
+                        tick,
+                        tool_labels,
+                        rows,
+                    );
+                    if use_rail {
+                        prepend_process_rail(
+                            &mut rows[group_row_start..],
+                            &mut inline_images[group_img_start..],
+                        );
+                    }
                     idx = end;
                     continue;
                 }
-                read_group::build_expanded_read_group_header(group, width, tick, tool_labels, &mut rows);
-                let child_width = width.saturating_sub(2).max(8);
+                read_group::build_expanded_read_group_header(
+                    group,
+                    item_width,
+                    tick,
+                    tool_labels,
+                    rows,
+                );
+                let child_width = item_width.saturating_sub(2).max(8);
                 for entry in group {
                     let child_start = rows.len();
+                    let child_img_start = inline_images.len();
                     entry_starts.insert(entry.id, child_start);
                     if let EntryKind::Tool {
                         name,
@@ -315,23 +588,21 @@ pub fn build_body(
                             tick,
                             tool_labels,
                             cache,
-                            &mut rows,
-                            &mut inline_images,
+                            rows,
+                            inline_images,
                         );
                         // 为展开的探索组子项添加柔和左侧导轨 `│ `，清晰标示层级归属
-                        for row in &mut rows[child_start..] {
-                            row.spans.insert(0, Span::styled("│ ", theme::faint()));
-                            for (a, b, _) in &mut row.links {
-                                *a = a.saturating_add(2);
-                                *b = b.saturating_add(2);
-                            }
-                            for btn in &mut row.buttons {
-                                btn.col_start = btn.col_start.saturating_add(2);
-                                btn.col_end = btn.col_end.saturating_add(2);
-                            }
-                            row.copy_meta.content_left = row.copy_meta.content_left.saturating_add(2);
-                        }
+                        prepend_process_rail(
+                            &mut rows[child_start..],
+                            &mut inline_images[child_img_start..],
+                        );
                     }
+                }
+                if use_rail {
+                    prepend_process_rail(
+                        &mut rows[group_row_start..],
+                        &mut inline_images[group_img_start..],
+                    );
                 }
                 idx = end;
                 continue;
@@ -339,7 +610,9 @@ pub fn build_body(
         }
 
         let entry = &entries[idx];
-        entry_starts.insert(entry.id, rows.len());
+        let entry_row_start = rows.len();
+        let entry_img_start = inline_images.len();
+        entry_starts.insert(entry.id, entry_row_start);
         match &entry.kind {
             EntryKind::User { images } => build_user(
                 entry,
@@ -347,10 +620,10 @@ pub fn build_body(
                 transcript
                     .fold_reveal(entry.id, FoldSection::UserText)
                     .effective_limit(USER_TEXT_FOLD_LIMIT),
-                width,
+                item_width,
                 tool_labels,
-                &mut rows,
-                &mut inline_images,
+                rows,
+                inline_images,
             ),
             EntryKind::Thought {
                 started,
@@ -364,15 +637,17 @@ pub fn build_body(
                 *started,
                 *elapsed,
                 *display,
-                width,
+                item_width,
                 tick,
                 tool_labels,
                 cache,
-                &mut rows,
+                rows,
             ),
-            EntryKind::Tool { expanded, name, .. } if crate::subagent::is_subagent_family_tool(name)
-                && subagents.iter().any(|agent| agent.entry_id == entry.id) => {
-                subagent::append(entry.id, subagents, *expanded, width, tool_labels, &mut rows);
+            EntryKind::Tool { expanded, name, .. }
+                if crate::subagent::is_subagent_family_tool(name)
+                    && subagents.iter().any(|agent| agent.entry_id == entry.id) =>
+            {
+                subagent::append(entry.id, subagents, *expanded, item_width, tool_labels, rows);
             }
             EntryKind::Tool {
                 name,
@@ -399,44 +674,40 @@ pub fn build_body(
                 images,
                 *expanded,
                 *image_collapsed,
-                width,
+                item_width,
                 tick,
                 tool_labels,
                 cache,
-                &mut rows,
-                &mut inline_images,
+                rows,
+                inline_images,
             ),
-            EntryKind::Assistant { done_line } => {
-                build_assistant(
-                    entry,
-                    done_line.as_deref(),
-                    width,
-                    cache,
-                    &mut rows,
-                    &mut inline_images,
-                )
-            }
-            EntryKind::Plan { items, expanded } => {
-                plan::build_plan(
-                    entry.id,
-                    items,
-                    *expanded,
-                    width,
-                    busy,
-                    tick,
-                    tool_labels,
-                    &mut rows,
-                )
-            }
-            EntryKind::Notice { is_error } => build_notice(entry, *is_error, width, &mut rows),
+            EntryKind::Assistant { done_line } => build_assistant(
+                entry,
+                done_line.as_deref(),
+                item_width,
+                cache,
+                rows,
+                inline_images,
+            ),
+            EntryKind::Plan { items, expanded } => plan::build_plan(
+                entry.id,
+                items,
+                *expanded,
+                item_width,
+                busy,
+                tick,
+                tool_labels,
+                rows,
+            ),
+            EntryKind::Notice { is_error } => build_notice(entry, *is_error, item_width, rows),
+        }
+        if use_rail {
+            prepend_process_rail(
+                &mut rows[entry_row_start..],
+                &mut inline_images[entry_img_start..],
+            );
         }
         idx += 1;
-    }
-
-    BuiltBody {
-        rows,
-        entry_starts,
-        inline_images,
     }
 }
 
