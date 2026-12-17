@@ -43,7 +43,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::acp::{
-    AcpClient, ConfigOption, ModeInfo, PermissionRequest, SessionSummary, SlashCommandInfo,
+    AcpClient, ConfigOption, ModeInfo, PermissionRequest, QuotaBucket, SessionSummary,
+    SlashCommandInfo,
 };
 use crate::background::BackgroundTracker;
 use crate::clipboard::LoadedImage;
@@ -162,6 +163,7 @@ const LOCAL_COMMANDS: &[(&str, &str)] = &[
     ("bg", "切换铺底色 / 透明继承终端背景"),
     ("sidebar", "显示 / 隐藏右侧边栏 (Ctrl+B)"),
     ("todo", "展开 / 收起待办清单 (Ctrl+T，同 /todos)"),
+    ("usage", "查看会话 Token 用量与账号配额余量 (别名 /status /quota)"),
     ("copy", "复制回答原文（/copy [n|all]）；或鼠标直接拖拽划词自动复制"),
     ("mouse", "开关鼠标捕获（关闭后可直接终端划词）"),
     ("help", "查看快捷键与命令帮助"),
@@ -192,6 +194,9 @@ pub struct App {
     pub current_mode: String,
     pub fallback_model_name: String,
     pub tier: Option<String>,
+    pub quota_buckets: Vec<QuotaBucket>,
+    pub quota_loading: bool,
+    pub quota_error: Option<String>,
     pub available_commands: Vec<SlashCommandInfo>,
     pub recent_sessions: Vec<SessionSummary>,
     /// 后台并行存活的会话槽位表（按 ACP `session_id` 索引，支持零延迟无缝切换）
@@ -281,6 +286,9 @@ impl App {
                 "连接中…".into()
             },
             tier: None,
+            quota_buckets: Vec::new(),
+            quota_loading: false,
+            quota_error: None,
             available_commands: Vec::new(),
             recent_sessions: Vec::new(),
             parallel_sessions: HashMap::new(),

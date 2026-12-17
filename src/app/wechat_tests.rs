@@ -587,7 +587,7 @@ fn wechat_text_conversation_supports_model_workspace_new_resume_and_controls() {
         .iter()
         .any(|t| t.contains("已切换会话") && t.contains(&ws_a_str)));
 
-    // 5. 状态 / 任务 / 队列 / 帮助 / 中断指令
+    // 5. 状态 / 用量 / 任务 / 队列 / 帮助 / 中断指令
     app.transcript.update_plan(vec![PlanItem {
         content: "完善微信指令".into(),
         status: "completed".into(),
@@ -602,6 +602,44 @@ fn wechat_text_conversation_supports_model_workspace_new_resume_and_controls() {
     assert!(info_texts.iter().any(|t| t.contains("[任务清单]") && t.contains("[x] 完善微信指令")));
     assert!(info_texts.iter().any(|t| t.contains("队列策略已切换为")));
     assert!(info_texts.iter().any(|t| t.contains("[微信指令帮助]") && t.contains("/new")));
+
+    // 5.1 TUI `/usage` 与微信 `/usage` 联动异步配额刷新
+    app.submit_text("/usage".into());
+    assert!(matches!(acp_rx.try_recv().unwrap(), AcpCommand::FetchQuotaUsage));
+    assert!(
+        app.picker
+            .as_ref()
+            .is_some_and(|p| p.kind == crate::ui::overlay::PickerKind::Status)
+    );
+    send_wx(&mut app, "/usage");
+    assert!(matches!(acp_rx.try_recv().unwrap(), AcpCommand::FetchQuotaUsage));
+    app.handle_acp_event(AcpEvent::QuotaUsageUpdated(Ok(vec![
+        crate::acp::QuotaBucket {
+            id: "gemini-5h".into(),
+            group_name: "Gemini Models".into(),
+            bucket_name: "Five Hour Limit Remaining".into(),
+            window: "5h".into(),
+            remaining_pct: 82,
+            reset_time: "2026-12-16T14:40:58Z".into(),
+            description: String::new(),
+        },
+    ])));
+    let usage_cmds = drain_cmds(&mut broker_rx);
+    let usage_texts = direct_texts(&usage_cmds);
+    assert!(
+        usage_texts
+            .iter()
+            .any(|t| t.contains("账号配额:") && t.contains("Gemini Models (5小时限额): 剩余 82%"))
+    );
+    assert!(
+        app.picker
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.label.contains("Gemini Models (5小时限额)") && i.label.contains("82%"))
+    );
+    app.picker = None;
 
     app.busy = true;
     send_wx(&mut app, "/stop");

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::acp::PlanItem;
+use crate::acp::{PlanItem, QuotaBucket};
 use crate::todo::{TodoStatus, count_items, parse_status};
 use crate::transcript::{format_short, short_id};
 use crate::ui::overlay::{format_relative_time, same_directory};
@@ -18,6 +18,7 @@ pub const RESUME_PAGE_SIZE: usize = 8;
 pub enum WechatCommand {
     Help,
     Status,
+    Usage,
     Model(String),
     Effort(String),
     Mode(String),
@@ -118,6 +119,7 @@ pub struct StatusSnapshot<'a> {
     pub total_cached_read: u64,
     pub background_count: usize,
     pub plan_items: &'a [PlanItem],
+    pub quota_buckets: &'a [QuotaBucket],
 }
 
 /// 【微信接入】【解析文本指令】仅解析以 `/` 开头的受控指令，确保普通对话文本零误拦截。
@@ -137,6 +139,7 @@ pub fn parse_wechat_command(raw: &str) -> Option<WechatCommand> {
     match head.as_str() {
         "help" | "?" | "帮助" | "菜单" => Some(WechatCommand::Help),
         "status" | "info" | "状态" => Some(WechatCommand::Status),
+        "usage" | "quota" | "用量" | "额度" | "配额" => Some(WechatCommand::Usage),
         "model" | "models" | "模型" => Some(WechatCommand::Model(arg)),
         "effort" | "think" | "thinking" | "思考" => Some(WechatCommand::Effort(arg)),
         "mode" | "modes" | "模式" => Some(WechatCommand::Mode(arg)),
@@ -571,6 +574,27 @@ pub fn format_status_card(snap: &StatusSnapshot<'_>) -> String {
         let counts = count_items(snap.plan_items);
         lines.push(format!("任务清单: {}/{}", counts.finished(), counts.total));
     }
+    if !snap.quota_buckets.is_empty() {
+        lines.push("账号配额:".into());
+        for b in snap.quota_buckets {
+            let reset = b.compact_reset_label();
+            if reset.is_empty() {
+                lines.push(format!(
+                    "  - {} ({}): 剩余 {}%",
+                    b.group_name,
+                    b.window_label(),
+                    b.remaining_pct
+                ));
+            } else {
+                lines.push(format!(
+                    "  - {} ({}): 剩余 {}% ({reset})",
+                    b.group_name,
+                    b.window_label(),
+                    b.remaining_pct
+                ));
+            }
+        }
+    }
     lines.join("\n")
 }
 
@@ -621,7 +645,7 @@ pub fn format_help_card() -> String {
         "  /compact            压缩当前会话上下文",
         "",
         "状态与控制:",
-        "  /status             查看模型、工作区、上下文与队列状态（别名 /状态）",
+        "  /status · /usage    查看模型、工作区、上下文与账号配额余量（别名 /状态 /用量）",
         "  /todo               查看当前任务清单进度（别名 /任务）",
         "  /stop               中断当前正在进行的回复（别名 /停止）",
         "  /cancel             取消当前交互菜单、提问或图片暂存",
@@ -663,6 +687,8 @@ mod tests {
             Some(WechatCommand::Resume("all".into()))
         );
         assert_eq!(parse_wechat_command("/停止"), Some(WechatCommand::Stop));
+        assert_eq!(parse_wechat_command("/usage"), Some(WechatCommand::Usage));
+        assert_eq!(parse_wechat_command("/用量"), Some(WechatCommand::Usage));
         assert_eq!(parse_wechat_command("/last 2"), Some(WechatCommand::Last(2)));
     }
 

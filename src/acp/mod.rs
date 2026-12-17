@@ -19,7 +19,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use elicitation_parse::parse_elicitation_request;
-pub use parse::decode_acp_cwd;
+pub use parse::{decode_acp_cwd, parse_agy_usage_output};
 use parse::{extract_timestamp_field, parse_config_options, parse_session_update};
 use tool_norm::{extract_locations, extract_raw_tool_name, normalize_tool_call};
 pub use types::*;
@@ -316,6 +316,13 @@ impl AcpClient {
                                 });
                                 let _ = send_json(&mut writer, &resp).await;
                             }
+                            AcpCommand::FetchQuotaUsage => {
+                                spawn_quota_usage_query(
+                                    program.clone(),
+                                    cwd.clone(),
+                                    event_tx.clone(),
+                                );
+                            }
                         }
                     }
                     line_res = reader.next_line() => {
@@ -420,6 +427,67 @@ async fn send_json(writer: &mut tokio::process::ChildStdin, value: &Value) -> Re
     writer.write_all(&bytes).await?;
     writer.flush().await?;
     Ok(())
+}
+
+/// 异步调用 `<program> usage --json` 查询账号配额余量并通过 `event_tx` 回传，不阻塞 ACP 主管道。
+fn spawn_quota_usage_query(
+    program: String,
+    cwd: String,
+    event_tx: mpsc::UnboundedSender<AcpEvent>,
+) {
+    tokio::spawn(async move {
+        let bin = if program.trim().is_empty() {
+            "agy".to_string()
+        } else {
+            program
+        };
+        let mut cmd = Command::new(&bin);
+        cmd.args(["usage", "--json"])
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let res = match cmd.spawn() {
+            Ok(child) => {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    child.wait_with_output(),
+                )
+                .await
+                {
+                    Ok(Ok(output)) => {
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        match parse_agy_usage_output(&stdout) {
+                            Ok(buckets) => Ok(buckets),
+                            Err(parse_err) => {
+                                let err_tail = stderr.trim();
+                                if !err_tail.is_empty() {
+                                    Err(err_tail.lines().last().unwrap_or(err_tail).to_string())
+                                } else {
+                                    Err(parse_err)
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => Err(format!("读取 agy usage 输出失败: {e}")),
+                    Err(_) => Err("查询 agy usage 超时 (10s)".into()),
+                }
+            }
+            Err(e) => Err(format!("无法启动 {bin} usage: {e}")),
+        };
+        let _ = event_tx.send(AcpEvent::QuotaUsageUpdated(res));
+    });
 }
 
 async fn handle_incoming(

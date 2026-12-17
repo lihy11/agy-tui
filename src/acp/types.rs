@@ -121,6 +121,60 @@ pub struct TurnUsage {
     pub total_tokens: u64,
 }
 
+/// 单个模型组的账号配额余量桶（解析自 `agy usage --json`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaBucket {
+    pub id: String,
+    pub group_name: String,
+    pub bucket_name: String,
+    pub window: String,
+    pub remaining_pct: u8,
+    pub reset_time: String,
+    pub description: String,
+}
+
+impl QuotaBucket {
+    /// 返回配额时间窗口的中文简短标签（如 `5小时限额`、`周限额`）。
+    pub fn window_label(&self) -> &str {
+        let win = self.window.trim().to_ascii_lowercase();
+        let name = self.bucket_name.to_ascii_lowercase();
+        if win == "5h" || name.contains("five hour") || name.contains("5-hour") {
+            "5小时限额"
+        } else if win == "weekly" || name.contains("weekly") {
+            "周限额"
+        } else if win == "daily" || name.contains("daily") {
+            "日限额"
+        } else if !self.bucket_name.trim().is_empty() {
+            self.bucket_name.trim()
+        } else {
+            "限额"
+        }
+    }
+
+    /// 返回 10 格宽度的可视化进度条字符串（如 `▰▰▰▰▰▰▰▰▱▱`）。
+    pub fn progress_bar(&self) -> String {
+        const WIDTH: usize = 10;
+        let pct = self.remaining_pct.min(100);
+        let raw_filled = ((f64::from(pct) / 100.0) * WIDTH as f64).round() as usize;
+        let filled = if pct > 0 { raw_filled.max(1) } else { 0 }.min(WIDTH);
+        let empty = WIDTH.saturating_sub(filled);
+        format!("{}{}", "▰".repeat(filled), "▱".repeat(empty))
+    }
+
+    /// 返回紧凑的重置时间说明（将 RFC3339 转为本地 `MM-DD HH:MM` 重置时间）。
+    pub fn compact_reset_label(&self) -> String {
+        let trimmed = self.reset_time.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+            let local = dt.with_timezone(&chrono::Local);
+            return format!("重置 {}", local.format("%m-%d %H:%M"));
+        }
+        format!("重置 {trimmed}")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PlanItem {
     pub content: String,
@@ -233,6 +287,7 @@ pub enum AcpCommand {
         action: String,
         content: Option<Value>,
     },
+    FetchQuotaUsage,
     Shutdown,
 }
 
@@ -268,6 +323,7 @@ pub enum AcpEvent {
         message: String,
     },
     ConfigUpdated(Vec<ConfigOption>),
+    QuotaUsageUpdated(Result<Vec<QuotaBucket>, String>),
     Error(String),
     Disconnected(String),
 }

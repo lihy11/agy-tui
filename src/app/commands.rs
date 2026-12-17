@@ -192,6 +192,11 @@ impl App {
                 }
                 true
             }
+            "usage" | "status" | "quota" => {
+                self.request_quota_usage();
+                self.open_status_picker();
+                true
+            }
             "copy" => {
                 if arg.eq_ignore_ascii_case("all") {
                     let md = self.transcript.full_conversation_markdown();

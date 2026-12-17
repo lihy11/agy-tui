@@ -227,6 +227,11 @@ impl App {
                     }
                 }
                 "model" => self.open_config_picker("model", "选择模型", PickerKind::Model),
+                s if s == "refresh_usage" || s.starts_with("quota:") => {
+                    self.request_quota_usage();
+                    self.open_status_picker();
+                    self.toast("正在刷新账号配额余量…", false);
+                }
                 _ => {}
             },
             PickerKind::Queue => match item.id.as_str() {
@@ -471,7 +476,39 @@ impl App {
         self.picker = Some(PickerState::new(PickerKind::Theme, title, items, selected));
     }
 
+    /// 向主 ACP 客户端请求异步刷新 `agy usage --json` 账号配额余量。
+    pub(super) fn request_quota_usage(&mut self) {
+        if let Some(client) = &self.client {
+            self.quota_loading = true;
+            self.quota_error = None;
+            client.send(AcpCommand::FetchQuotaUsage);
+        }
+    }
+
     pub(super) fn open_status_picker(&mut self) {
+        let items = self.build_status_picker_items();
+        self.picker = Some(PickerState::new(
+            PickerKind::Status,
+            "上下文与账号用量 (/usage)",
+            items,
+            0,
+        ));
+    }
+
+    /// 在收到异步配额回包后原地刷新已打开的状态弹窗条目，保留当前高亮行。
+    pub(super) fn refresh_status_picker(&mut self) {
+        let prev_sel = self.picker.as_ref().map_or(0, |p| p.selected);
+        let items = self.build_status_picker_items();
+        let sel = prev_sel.min(items.len().saturating_sub(1));
+        self.picker = Some(PickerState::new(
+            PickerKind::Status,
+            "上下文与账号用量 (/usage)",
+            items,
+            sel,
+        ));
+    }
+
+    fn build_status_picker_items(&self) -> Vec<PickerItem> {
         use crate::transcript::format_short;
         let used = self.transcript.context_used;
         let win = self.transcript.context_window;
@@ -491,12 +528,12 @@ impl App {
             .unwrap_or("未连接")
             .to_string();
 
-        let items = vec![
+        let mut items = vec![
             PickerItem::simple(
                 "compact",
                 "压缩上下文 (/compact)",
                 format!(
-                    "当前 {}/{} ({:.1}%) · 回车立即压缩释放上下文",
+                    "当前 {}/{} ({:.1}%) | 回车立即压缩释放上下文",
                     format_short(used),
                     format_short(win),
                     pct
@@ -507,7 +544,7 @@ impl App {
                 "model",
                 format!("切换模型（当前 {}）", self.model_label()),
                 format!(
-                    "累计 输入 {} · 输出 {} · 缓存命中 {}%",
+                    "累计 输入 {} / 输出 {} / 缓存命中 {}%",
                     format_short(self.transcript.total_input),
                     format_short(self.transcript.total_output),
                     hit
@@ -516,12 +553,50 @@ impl App {
             ),
             PickerItem::simple("copy_id", "复制完整会话 ID", sid, false),
         ];
-        self.picker = Some(PickerState::new(
-            PickerKind::Status,
-            "上下文与会话状态",
-            items,
-            0,
-        ));
+
+        for (idx, b) in self.quota_buckets.iter().enumerate() {
+            let id = if b.id.is_empty() {
+                format!("quota:{idx}")
+            } else {
+                format!("quota:{}", b.id)
+            };
+            let label = format!(
+                "{} ({})  {} {}%",
+                b.group_name,
+                b.window_label(),
+                b.progress_bar(),
+                b.remaining_pct
+            );
+            let reset = b.compact_reset_label();
+            let detail = if self.quota_loading {
+                "正在刷新配额…".to_string()
+            } else if !reset.is_empty() {
+                format!("{reset} | 回车刷新")
+            } else {
+                "回车刷新配额".to_string()
+            };
+            items.push(PickerItem::simple(id, label, detail, false));
+        }
+
+        if self.quota_buckets.is_empty() {
+            if self.quota_loading {
+                items.push(PickerItem::simple(
+                    "refresh_usage",
+                    "账号配额余量（正在查询…）",
+                    "正在执行 agy usage 获取最新模型额度",
+                    false,
+                ));
+            } else if let Some(err) = &self.quota_error {
+                items.push(PickerItem::simple(
+                    "refresh_usage",
+                    "刷新账号配额余量 (/usage)",
+                    format!("查询失败：{err} | 回车重试"),
+                    false,
+                ));
+            }
+        }
+
+        items
     }
 
 
@@ -731,6 +806,7 @@ impl App {
             ("/resume · /new", "按当前目录/全部与最近时间搜索恢复会话（Tab 切换范围）"),
             ("/theme · /bg", "14 套内置配色 + 自定义 JSON (/theme export|reload|dir) / 透明背景"),
             ("/tools [zh|en|toggle]", "切换工具描述风格：中文标签 / 语义英文 (Ran · Read · Edited · Explored)"),
+            ("/usage · /status", "查看会话上下文、Token 统计与账号 5 小时/周配额余量"),
             ("/wechat [on|off|login]", "微信扫码接入、开关异步守护与状态查询（发图暂存，/end 提交）"),
             ("/copy [n|all] · /mouse", "复制回答原文 / 开关鼠标捕获；直接左键拖选松手自动复制"),
             ("鼠标拖拽 / 点击", "左键拖选正文或侧边栏松手即复制（不串栏）；点击展开或开链接"),

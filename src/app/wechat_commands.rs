@@ -37,6 +37,9 @@ pub enum PendingWechatAction {
         kind_label: String,
         requested_name: String,
     },
+    QuotaUsage {
+        reply_to: WechatReplyTarget,
+    },
 }
 
 impl App {
@@ -53,6 +56,17 @@ impl App {
             WechatCommand::Status => {
                 let card = self.build_wechat_status_card();
                 self.reply_wechat_target(&target, card);
+            }
+            WechatCommand::Usage => {
+                if self.client.is_some() {
+                    self.wechat.pending_action = Some(PendingWechatAction::QuotaUsage {
+                        reply_to: target,
+                    });
+                    self.request_quota_usage();
+                } else {
+                    let card = self.build_wechat_status_card();
+                    self.reply_wechat_target(&target, card);
+                }
             }
             WechatCommand::Todo => {
                 let card = format_todo_card(&self.transcript.latest_plan);
@@ -229,6 +243,21 @@ impl App {
             self.mode_label()
         };
         self.reply_wechat_target(&reply_to, format!("已{kind_label}：{current}"));
+    }
+
+    /// 【微信接入】【配额更新回调】收到 `QuotaUsageUpdated` 后向发起 `/usage` 的微信用户返回完整状态与配额卡片。
+    pub(super) fn on_wechat_quota_updated(&mut self) {
+        let Some(PendingWechatAction::QuotaUsage { reply_to }) = self.wechat.pending_action.take()
+        else {
+            return;
+        };
+        let mut card = self.build_wechat_status_card();
+        if self.quota_buckets.is_empty()
+            && let Some(err) = &self.quota_error
+        {
+            card.push_str(&format!("\n账号配额: 获取失败 ({err})"));
+        }
+        self.reply_wechat_target(&reply_to, card);
     }
 
     /// 【微信接入】【ACP 错误回调】挂起微信操作遇到后端报错时及时反馈给微信用户。
@@ -569,6 +598,7 @@ impl App {
             total_cached_read: self.transcript.total_cached_read,
             background_count: self.background.running_tasks().len(),
             plan_items: &self.transcript.latest_plan,
+            quota_buckets: &self.quota_buckets,
         })
     }
 

@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::tool_images::{extract_content_images, extract_tool_images};
 use super::tool_norm::{extract_locations, extract_raw_tool_name, normalize_tool_call};
 use super::types::{
-    ConfigChoice, ConfigOption, PlanItem, SessionUpdate, SlashCommandInfo, ToolDiff,
+    ConfigChoice, ConfigOption, PlanItem, QuotaBucket, SessionUpdate, SlashCommandInfo, ToolDiff,
 };
 
 pub(super) fn parse_config_options(val: &Value) -> Vec<ConfigOption> {
@@ -559,11 +559,138 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// 解析 `agy usage --json`（或纯文本 TSV 回退）输出的账号配额桶列表。
+///
+/// 参数:
+/// - `raw`: `agy usage --json` 标准输出文本
+///
+/// 返回:
+/// - 解析成功且包含至少一个配额桶时返回 `Ok(Vec<QuotaBucket>)`，否则返回可读错误信息
+pub fn parse_agy_usage_output(raw: &str) -> Result<Vec<QuotaBucket>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("agy usage 返回空输出".into());
+    }
+
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(err_msg) = val
+            .get("error")
+            .and_then(|e| e.as_str().or_else(|| e["message"].as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(err_msg.to_string());
+        }
+
+        let mut buckets = Vec::new();
+        if let Some(groups) = val.pointer("/command/data/groups").and_then(Value::as_array) {
+            for group in groups {
+                let group_name = group["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Models")
+                    .to_string();
+                let Some(arr) = group["buckets"].as_array() else {
+                    continue;
+                };
+                for item in arr {
+                    let id = item["id"].as_str().unwrap_or("").trim().to_string();
+                    let bucket_name = item["name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let window = item["window"].as_str().unwrap_or("").trim().to_string();
+                    let frac = item["remaining_fraction"]
+                        .as_f64()
+                        .or_else(|| item["remainingFraction"].as_f64())
+                        .unwrap_or(0.0);
+                    let remaining_pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u8;
+                    let reset_time = item["reset_time"]
+                        .as_str()
+                        .or_else(|| item["resetTime"].as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let description = item["description"]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    buckets.push(QuotaBucket {
+                        id,
+                        group_name: group_name.clone(),
+                        bucket_name,
+                        window,
+                        remaining_pct,
+                        reset_time,
+                        description,
+                    });
+                }
+            }
+        }
+        if !buckets.is_empty() {
+            return Ok(buckets);
+        }
+
+        if let Some(resp_text) = val["response"].as_str() {
+            let fallback = parse_agy_usage_tsv(resp_text);
+            if !fallback.is_empty() {
+                return Ok(fallback);
+            }
+        }
+    }
+
+    let tsv = parse_agy_usage_tsv(trimmed);
+    if !tsv.is_empty() {
+        return Ok(tsv);
+    }
+    Err("未能解析 agy usage 配额数据".into())
+}
+
+fn parse_agy_usage_tsv(raw: &str) -> Vec<QuotaBucket> {
+    let mut out = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let group_name = cols[0];
+        let bucket_name = cols[1];
+        let Some(pct_str) = cols[2].strip_suffix('%') else {
+            continue;
+        };
+        let Ok(pct) = pct_str.trim().parse::<u8>() else {
+            continue;
+        };
+        let reset_time = cols.get(3).copied().unwrap_or("").to_string();
+        let lower_name = bucket_name.to_ascii_lowercase();
+        let window = if lower_name.contains("five hour") || lower_name.contains("5-hour") {
+            "5h"
+        } else if lower_name.contains("weekly") {
+            "weekly"
+        } else {
+            ""
+        };
+        out.push(QuotaBucket {
+            id: format!("tsv-{idx}"),
+            group_name: group_name.to_string(),
+            bucket_name: bucket_name.to_string(),
+            window: window.to_string(),
+            remaining_pct: pct.min(100),
+            reset_time,
+            description: String::new(),
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
-    use super::{SessionUpdate, decode_acp_cwd, parse_session_update};
+    use super::{SessionUpdate, decode_acp_cwd, parse_agy_usage_output, parse_session_update};
 
     #[test]
     fn decodes_percent_encoded_windows_acp_cwd() {
@@ -649,6 +776,67 @@ mod tests {
             }
             other => panic!("expected ToolCallOutputDelta, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_agy_usage_json_and_tsv_fallback() {
+        let raw_json = r#"{
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.9347,
+                                    "reset_time": "2026-12-23T02:59:03Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.8231,
+                                    "reset_time": "2026-12-16T14:40:58Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1.0
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let buckets = parse_agy_usage_output(raw_json).expect("parse agy usage json");
+        assert_eq!(buckets.len(), 3);
+        assert_eq!(buckets[0].group_name, "Gemini Models");
+        assert_eq!(buckets[0].window_label(), "周限额");
+        assert_eq!(buckets[0].remaining_pct, 93);
+        assert_eq!(buckets[1].window_label(), "5小时限额");
+        assert_eq!(buckets[1].remaining_pct, 82);
+        assert_eq!(buckets[2].group_name, "Claude and GPT models");
+        assert_eq!(buckets[2].remaining_pct, 100);
+
+        let raw_tsv = "Gemini Models\tWeekly Limit Remaining\t91%\t2026-12-23T02:59:03Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n";
+        let tsv_buckets = parse_agy_usage_output(raw_tsv).expect("parse agy usage tsv");
+        assert_eq!(tsv_buckets.len(), 2);
+        assert_eq!(tsv_buckets[0].remaining_pct, 91);
+        assert_eq!(tsv_buckets[0].window_label(), "周限额");
+        assert_eq!(tsv_buckets[1].remaining_pct, 100);
+        assert_eq!(tsv_buckets[1].window_label(), "5小时限额");
     }
 }
 

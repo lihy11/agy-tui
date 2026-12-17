@@ -178,6 +178,26 @@ impl App {
                 self.sync_wechat_state();
                 self.on_wechat_config_updated();
             }
+            AcpEvent::QuotaUsageUpdated(res) => {
+                self.quota_loading = false;
+                match res {
+                    Ok(buckets) => {
+                        self.quota_buckets = buckets;
+                        self.quota_error = None;
+                    }
+                    Err(err) => {
+                        self.quota_error = Some(err);
+                    }
+                }
+                if self
+                    .picker
+                    .as_ref()
+                    .is_some_and(|p| p.kind == crate::ui::overlay::PickerKind::Status)
+                {
+                    self.refresh_status_picker();
+                }
+                self.on_wechat_quota_updated();
+            }
             AcpEvent::Error(msg) => {
                 if self.active_backend_id == 0 {
                     self.connecting = false;
