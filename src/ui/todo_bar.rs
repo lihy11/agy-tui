@@ -99,7 +99,7 @@ fn compute_expanded_window(items: &[PlanItem], body_cap: usize) -> ExpandedWindo
 /// 返回:
 /// - 需占用的高度行数（`0` 表示不渲染）
 pub(super) fn measure_height(items: &[PlanItem], expanded: bool, main_height: u16) -> u16 {
-    if items.is_empty() || main_height < 14 {
+    if items.is_empty() || main_height < 14 || todo::count_items(items).all_done() {
         return 0;
     }
     if !expanded {

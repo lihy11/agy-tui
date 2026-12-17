@@ -534,6 +534,7 @@ fn build_thought(
 fn is_compact_process_entry(entry: &Entry, transcript: &Transcript) -> bool {
     match &entry.kind {
         EntryKind::Thought { display, .. } => *display == ThoughtDisplay::Collapsed,
+        EntryKind::Plan { expanded, .. } => !*expanded,
         EntryKind::Tool {
             name,
             kind,

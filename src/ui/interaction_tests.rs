@@ -487,6 +487,30 @@ fn agy_update_steps_renders_in_timeline_sidebar_and_narrow_todo_bar() {
         "short terminal expanded todo bar must keep focused step and overflow counts:\n{short_text}"
     );
 
+    // 5.5 全部步骤完成（10/10）时，底部停靠待办栏自动收起隐藏，仅保留正文时间线中的单行「✓ 待办 · 10/10」卡片
+    let done_steps: Vec<serde_json::Value> = (0..10)
+        .map(|i| json!({ "title": format!("长步骤 {i}"), "status": "done" }))
+        .collect();
+    app.handle_acp_event(AcpEvent::Update {
+        session_id: "parent".into(),
+        update: SessionUpdate::ToolCall {
+            call_id: "call_steps_all_done".into(),
+            name: "update_steps".into(),
+            title: "Run update_steps".into(),
+            kind: "other".into(),
+            status: "completed".into(),
+            raw_input: Some(json!({ "steps": done_steps })),
+            output: None,
+            diffs: vec![],
+            images: vec![],
+        },
+    });
+    narrow_term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        app.last_hits.todo_bar_toggle.height, 0,
+        "bottom docked todo bar should auto-hide once all steps are 100% done"
+    );
+
     // 6. 空数组清空任务清单时，正文时间线中的旧任务卡片同步清理
     app.handle_acp_event(AcpEvent::Update {
         session_id: "parent".into(),

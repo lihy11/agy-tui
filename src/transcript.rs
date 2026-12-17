@@ -174,6 +174,14 @@ impl Transcript {
     }
 
     pub fn push_user(&mut self, text: String, images: Vec<ImageChip>) {
+        // 新一轮用户提问开始时，若上一轮待办已 100% 完成则自动清空活跃待办状态，历史记录仍留在原回合时间线中
+        if !text.trim().is_empty()
+            && !self.latest_plan.is_empty()
+            && crate::todo::count_items(&self.latest_plan).all_done()
+        {
+            self.latest_plan.clear();
+            self.latest_plan_entry_id = None;
+        }
         if let Some(last) = self.entries.last_mut()
             && matches!(last.kind, EntryKind::User { .. })
                 && self.turn_started.is_none()
@@ -326,12 +334,20 @@ impl Transcript {
             return;
         }
         // 2. 若当前回合（最近一条用户消息之后）已存在任务卡片，则原地更新内容，不重复堆叠多张清单
+        let all_done = crate::todo::count_items(&items).all_done();
         for e in self.entries.iter_mut().rev() {
             if matches!(e.kind, EntryKind::User { .. }) {
                 break;
             }
-            if let EntryKind::Plan { items: existing, .. } = &mut e.kind {
+            if let EntryKind::Plan {
+                items: existing,
+                expanded,
+            } = &mut e.kind
+            {
                 *existing = items;
+                if all_done && !self.default_plan_expanded {
+                    *expanded = false;
+                }
                 self.latest_plan_entry_id = Some(e.id);
                 return;
             }
