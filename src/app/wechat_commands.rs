@@ -270,7 +270,8 @@ impl App {
                 PendingWechatAction::ListSessions { reply_to, .. }
                 | PendingWechatAction::NewSession { reply_to }
                 | PendingWechatAction::LoadSession { reply_to }
-                | PendingWechatAction::SwitchConfig { reply_to, .. } => reply_to,
+                | PendingWechatAction::SwitchConfig { reply_to, .. }
+                | PendingWechatAction::QuotaUsage { reply_to } => reply_to,
             };
             self.reply_wechat_target(&reply_to, format!("操作失败：{err}"));
         }
