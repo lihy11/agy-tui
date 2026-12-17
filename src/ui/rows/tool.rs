@@ -27,6 +27,42 @@ use super::{BodyImageBlock, MdCache, RenderRow, RowAction, RowCopyMeta, SPINNER,
 /// 读取工具首次点击展开时的默认预览视觉行数。
 pub(super) const READ_PREVIEW_INITIAL_LINES: usize = 24;
 
+/// 精简工具标题中的目标文件路径：剥离残留的 `File ` 前缀，并将 3 级及以上的长路径浓缩为 `…/父目录/文件名`。
+fn compact_tool_target(kind: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("File ")
+        .or_else(|| trimmed.strip_prefix("file "))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() {
+        return raw.to_string();
+    }
+
+    let (path_part, suffix) = match stripped.find(" (+") {
+        Some(idx) => (&stripped[..idx], &stripped[idx..]),
+        None => (stripped, ""),
+    };
+    let looks_like_path = matches!(kind, "edit" | "delete" | "move")
+        || (!path_part.contains(' ') && (path_part.contains('/') || path_part.contains('\\')));
+    if !looks_like_path {
+        return stripped.to_string();
+    }
+
+    let segs: Vec<&str> = path_part
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segs.len() >= 3 {
+        let parent = segs[segs.len() - 2];
+        let file = segs[segs.len() - 1];
+        if parent != ".." {
+            return format!("…/{parent}/{file}{suffix}");
+        }
+    }
+    stripped.to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_tool(
     entry_id: u64,
@@ -111,7 +147,8 @@ pub(super) fn build_tool(
     } else if clean_title.eq_ignore_ascii_case(name) {
         format!("{kind_label} · {name}")
     } else {
-        format!("{kind_label} · {clean_title}")
+        let target = compact_tool_target(kind, &clean_title);
+        format!("{kind_label} · {target}")
     };
 
     // 预计算并缓存每个 diff 的统计，避免每帧对历史编辑记录重复执行 Myers Diff

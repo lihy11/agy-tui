@@ -95,8 +95,8 @@ fn fold_marker_hover_left_right_and_reset() {
         .slice_row_text(app.last_hits.body.y + 1, base_x, 80);
     assert!(row0.contains("line 000") && row0.contains("▸"), "row0: {row0}");
     assert!(
-        !row1.contains("File ../fx") && row1.contains("../fx/edu-concept/results/report.md"),
-        "tool title should strip redundant File prefix: {row1}"
+        !row1.contains("File ") && row1.contains("…/results/report.md"),
+        "tool title should strip redundant File prefix and compact path: {row1}"
     );
 
     // 3. 回合结束：底部流式思考也自动折叠为 1 行，与上方工具调用紧凑并列（共 3 行，无空行）
