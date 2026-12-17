@@ -117,7 +117,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [build]
-    if: github.event_name == 'push' || inputs.publish || inputs.tag != ''
+    if: always() && needs.build.result != 'cancelled' && (github.event_name == 'push' || inputs.publish || inputs.tag != '')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
