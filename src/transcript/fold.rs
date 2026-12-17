@@ -114,4 +114,41 @@ impl Transcript {
         self.fold_reveals.retain(|(id, _), _| *id != entry_id);
         self.full_file_reads.remove(&entry_id);
     }
+
+    /// 判断当前是否存在启用了「查看完整本地文件」的条目。
+    pub fn has_full_file_reads(&self) -> bool {
+        !self.full_file_reads.is_empty()
+    }
+
+    /// 将当前全部折叠展开状态与问答记录摘要写入哈希器（供 `BuiltBody` 帧间缓存校验）。
+    pub fn hash_ui_state(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::{Hash, Hasher};
+        self.fold_reveals.len().hash(h);
+        let mut fold_acc = 0u64;
+        for ((eid, sec), rev) in &self.fold_reveals {
+            let mut sub = std::collections::hash_map::DefaultHasher::new();
+            eid.hash(&mut sub);
+            sec.hash(&mut sub);
+            rev.extra_lines.hash(&mut sub);
+            rev.show_all.hash(&mut sub);
+            fold_acc ^= sub.finish();
+        }
+        fold_acc.hash(h);
+
+        self.full_file_reads.len().hash(h);
+        let mut ff_acc = 0u64;
+        for id in &self.full_file_reads {
+            ff_acc ^= id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        ff_acc.hash(h);
+
+        self.expanded_read_groups.len().hash(h);
+        let mut rg_acc = 0u64;
+        for id in &self.expanded_read_groups {
+            rg_acc ^= id.wrapping_mul(0x517C_C1B7_2722_0A95);
+        }
+        rg_acc.hash(h);
+
+        self.question_records.len().hash(h);
+    }
 }

@@ -82,6 +82,157 @@ pub struct BuiltBody {
     pub inline_images: Vec<BodyImageBlock>,
 }
 
+/// 带帧间缓存的正文构建入口：当上下滚动或鼠标悬停移动且对话内容、宽度、折叠状态均未变化时，
+/// 直接以 `O(1)` 返回上一帧构建好的 `Arc<BuiltBody>`，消除滚动时的全量 `Span` 克隆与 JSON/文件探测开销。
+pub fn build_body_cached(
+    transcript: &Transcript,
+    subagents: &[crate::subagent::Agent],
+    width: u16,
+    busy: bool,
+    tick: usize,
+    tool_labels: ToolLabelStyle,
+    cache: &mut MdCache,
+) -> std::sync::Arc<BuiltBody> {
+    if !transcript.has_full_file_reads() {
+        let fp = compute_body_fingerprint(transcript, subagents, width, busy, tick, tool_labels);
+        if let Some((cached_fp, body)) = &cache.last_body
+            && *cached_fp == fp
+        {
+            return std::sync::Arc::clone(body);
+        }
+        let built = std::sync::Arc::new(build_body(
+            transcript,
+            subagents,
+            width,
+            busy,
+            tick,
+            tool_labels,
+            cache,
+        ));
+        cache.last_body = Some((fp, std::sync::Arc::clone(&built)));
+        return built;
+    }
+    let built = std::sync::Arc::new(build_body(
+        transcript,
+        subagents,
+        width,
+        busy,
+        tick,
+        tool_labels,
+        cache,
+    ));
+    cache.last_body = None;
+    built
+}
+
+fn compute_body_fingerprint(
+    transcript: &Transcript,
+    subagents: &[crate::subagent::Agent],
+    width: u16,
+    busy: bool,
+    tick: usize,
+    tool_labels: ToolLabelStyle,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    width.hash(&mut h);
+    busy.hash(&mut h);
+    tool_labels.hash(&mut h);
+    theme::revision().hash(&mut h);
+    crate::term_image::detect_protocol().hash(&mut h);
+    crate::term_image::probe::cell_pixel_size().hash(&mut h);
+    (transcript.default_thought_display as u8).hash(&mut h);
+    transcript.default_plan_expanded.hash(&mut h);
+    transcript.hash_ui_state(&mut h);
+
+    let mut has_active_spinner = busy || subagents.iter().any(|a| !a.phase.finished());
+    transcript.entries.len().hash(&mut h);
+    for (idx, e) in transcript.entries.iter().enumerate() {
+        e.id.hash(&mut h);
+        e.text.len().hash(&mut h);
+        if idx + 2 >= transcript.entries.len() {
+            e.text.hash(&mut h);
+        }
+        match &e.kind {
+            EntryKind::User { images } => {
+                1u8.hash(&mut h);
+                images.len().hash(&mut h);
+                for img in images {
+                    img.expanded.hash(&mut h);
+                }
+            }
+            EntryKind::Thought {
+                elapsed, display, ..
+            } => {
+                2u8.hash(&mut h);
+                elapsed.is_some().hash(&mut h);
+                (*display as u8).hash(&mut h);
+                if elapsed.is_none() {
+                    has_active_spinner = true;
+                }
+            }
+            EntryKind::Tool {
+                status,
+                title,
+                output,
+                diffs,
+                images,
+                expanded,
+                image_collapsed,
+                ..
+            } => {
+                3u8.hash(&mut h);
+                status.hash(&mut h);
+                title.hash(&mut h);
+                output.len().hash(&mut h);
+                if idx + 2 >= transcript.entries.len() {
+                    output.hash(&mut h);
+                }
+                diffs.len().hash(&mut h);
+                images.len().hash(&mut h);
+                expanded.hash(&mut h);
+                image_collapsed.hash(&mut h);
+                if !matches!(
+                    status.as_str(),
+                    "completed" | "failed" | "error" | "cancelled" | "pending"
+                ) {
+                    has_active_spinner = true;
+                }
+            }
+            EntryKind::Assistant { done_line } => {
+                4u8.hash(&mut h);
+                done_line.hash(&mut h);
+            }
+            EntryKind::Plan { items, expanded } => {
+                5u8.hash(&mut h);
+                items.len().hash(&mut h);
+                expanded.hash(&mut h);
+                for it in items {
+                    it.content.hash(&mut h);
+                    it.status.hash(&mut h);
+                }
+            }
+            EntryKind::Notice { is_error } => {
+                6u8.hash(&mut h);
+                is_error.hash(&mut h);
+            }
+        }
+    }
+
+    subagents.len().hash(&mut h);
+    for a in subagents {
+        a.entry_id.hash(&mut h);
+        (a.phase as u8).hash(&mut h);
+        a.role_label().hash(&mut h);
+        a.elapsed_label().hash(&mut h);
+    }
+
+    if has_active_spinner {
+        (tick % SPINNER.len()).hash(&mut h);
+    }
+    h.finish()
+}
+
 pub fn build_body(
     transcript: &Transcript,
     subagents: &[crate::subagent::Agent],

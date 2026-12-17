@@ -55,6 +55,7 @@ pub struct MdCache {
     thoughts: HashMap<ThoughtCacheKey, CachedEntry<Vec<String>>>,
     diffs: HashMap<(u64, usize), CachedEntry<Arc<diff::ComputedDiff>>>,
     read_files: HashMap<String, CachedReadFile>,
+    pub(super) last_body: Option<(u64, Arc<super::BuiltBody>)>,
 }
 
 impl MdCache {
@@ -66,6 +67,7 @@ impl MdCache {
             thoughts: HashMap::new(),
             diffs: HashMap::new(),
             read_files: HashMap::new(),
+            last_body: None,
         }
     }
 

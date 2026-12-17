@@ -3,7 +3,10 @@
 //! 默认在工具条下方直接展示紧凑小图（可一键收起/再展开），点击小图用系统看图器（`xdg-open`）打开原图；
 //! 展开工具详情时展示完整路径与更大尺寸预览。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ratatui::text::Span;
 use serde_json::Value;
@@ -16,6 +19,50 @@ use crate::theme;
 
 use super::fold::{self, InlineAction, InlineButton};
 use super::{BodyImageBlock, RenderRow, RowAction, RowCopyMeta};
+
+const FILE_EXIST_TTL: Duration = Duration::from_secs(5);
+const FILE_EXIST_CACHE_MAX: usize = 256;
+
+/// 带 5 秒进程内缓存的图片文件存在性检查，彻底避免滚动或流式重绘期间高频触发磁盘 `stat` 系统调用。
+fn is_existing_supported_image(path: &str) -> bool {
+    let trimmed = path.trim();
+    if !term_image::is_supported_image_path(trimmed) {
+        return false;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    if let Ok(guard) = lock.lock()
+        && let Some((at, exists)) = guard.get(trimmed)
+        && now.duration_since(*at) < FILE_EXIST_TTL
+    {
+        return *exists;
+    }
+    let exists = std::path::Path::new(trimmed).is_file();
+    if let Ok(mut guard) = lock.lock() {
+        if guard.len() >= FILE_EXIST_CACHE_MAX {
+            guard.retain(|_, (at, _)| now.duration_since(*at) < FILE_EXIST_TTL);
+            if guard.len() >= FILE_EXIST_CACHE_MAX {
+                guard.clear();
+            }
+        }
+        guard.insert(trimmed.to_string(), (now, exists));
+    }
+    exists
+}
+
+/// 快速判断 JSON 文本中是否可能包含受支持的图片扩展名，避免对普通 JSON 工具输出每帧执行 `serde_json::from_str`。
+fn has_image_ext_hint(text: &str) -> bool {
+    let lower = text.as_bytes();
+    lower.windows(4).any(|w| {
+        w.eq_ignore_ascii_case(b".png")
+            || w.eq_ignore_ascii_case(b".jpg")
+            || w.eq_ignore_ascii_case(b".gif")
+            || w.eq_ignore_ascii_case(b".bmp")
+    }) || lower
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b".jpeg") || w.eq_ignore_ascii_case(b".webp"))
+}
 
 /// 未展开工具详情时的紧凑默认小图尺寸上限（保持紧凑克制，兼容读图与生图场景）。
 const TOOL_COMPACT_MAX_COLS: usize = 16;
@@ -111,8 +158,7 @@ pub(super) fn resolve_tool_images(
                 Some(orig_idx),
             );
         } else if let Some(path) = &img.path
-            && term_image::is_supported_image_path(path)
-            && std::path::Path::new(path).is_file()
+            && is_existing_supported_image(path)
         {
             push_unique_image(
                 &mut out,
@@ -126,8 +172,7 @@ pub(super) fn resolve_tool_images(
 
     // 2. 读图工具指向本地图片文件时补齐来源（若 ACP 已返回单张无路径 Base64 则合并路径避免双份重复）
     if let Some(p) = read_path
-        && term_image::is_supported_image_path(p)
-        && std::path::Path::new(p).is_file()
+        && is_existing_supported_image(p)
     {
         if out.len() == 1
             && out[0].display_path.is_none()
@@ -147,9 +192,10 @@ pub(super) fn resolve_tool_images(
         }
     }
 
-    // 3. 兼容 JSON / 文本输出中返回的图片保存路径（先做首字符快速过滤，避免非 JSON 输出每帧触发解析）
+    // 3. 兼容 JSON / 文本输出中返回的图片保存路径（先做首字符与图片后缀快速过滤，避免普通 JSON 输出触发解析与磁盘检查）
     let trimmed_out = output.trim();
     if (trimmed_out.starts_with('{') || trimmed_out.starts_with('['))
+        && has_image_ext_hint(trimmed_out)
         && let Ok(val) = serde_json::from_str::<Value>(trimmed_out)
     {
         if let Some(arr) = val["images"].as_array() {
@@ -157,7 +203,7 @@ pub(super) fn resolve_tool_images(
                 if let Some(p) = item["local_path"]
                     .as_str()
                     .or_else(|| item["path"].as_str())
-                    .filter(|p| term_image::is_supported_image_path(p) && std::path::Path::new(p).is_file())
+                    .filter(|p| is_existing_supported_image(p))
                 {
                     push_unique_image(
                         &mut out,
@@ -172,7 +218,7 @@ pub(super) fn resolve_tool_images(
         for key in ["local_path", "image_path", "saved_path", "path"] {
             if let Some(p) = val[key]
                 .as_str()
-                .filter(|p| term_image::is_supported_image_path(p) && std::path::Path::new(p).is_file())
+                .filter(|p| is_existing_supported_image(p))
             {
                 push_unique_image(
                     &mut out,
@@ -185,7 +231,7 @@ pub(super) fn resolve_tool_images(
         }
     } else if let Some(rest) = trimmed_out.strip_prefix("[Image: source: ")
         && let Some((p, _)) = rest.rsplit_once(", image/")
-        && std::path::Path::new(p.trim()).is_file()
+        && is_existing_supported_image(p.trim())
     {
         let clean = p.trim().to_string();
         push_unique_image(
@@ -214,9 +260,7 @@ pub(super) fn resolve_tool_images(
         ] {
             if let Some(raw) = inp[key].as_str() {
                 let decoded = crate::acp::decode_acp_cwd(raw.trim());
-                if term_image::is_supported_image_path(&decoded)
-                    && std::path::Path::new(&decoded).is_file()
-                {
+                if is_existing_supported_image(&decoded) {
                     push_unique_image(
                         &mut out,
                         &mut seen_keys,

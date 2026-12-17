@@ -67,7 +67,8 @@ pub fn input_text_width(box_w: u16) -> u16 {
 
 use overlay::PickerState;
 use rows::{
-    InlineAction, InlineButton, MdCache, RowCopyMeta, ToolLabelStyle, build_body, row_to_line,
+    InlineAction, InlineButton, MdCache, RowCopyMeta, ToolLabelStyle, build_body_cached,
+    row_to_line,
 };
 use input_box::{InputBoxLayout, InputBoxStatus, draw_input_box, image_strip_height};
 use pulse_line::{draw_pulse_line, draw_scrollbar};
@@ -359,8 +360,8 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
     let body_bottom = chrome_top.saturating_sub(1).max(body_top);
     let text_room = content_w.saturating_sub(2).max(1);
 
-    // 1. 构建正文时间线，并根据当前滚动位置决定是否在主视图顶部黏住上条用户消息
-    let built = build_body(
+    // 1. 构建（或直接命中缓存复用）正文时间线，并根据当前滚动位置决定是否在主视图顶部黏住上条用户消息
+    let built = build_body_cached(
         view.transcript,
         view.subagents,
         text_room,
@@ -697,7 +698,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         inline_buttons,
         total_body_rows: total_rows,
         visible_body_rows: visible_rows,
-        entry_starts: built.entry_starts,
+        entry_starts: built.entry_starts.clone(),
         row_copy_meta,
         screen_snapshot,
     }

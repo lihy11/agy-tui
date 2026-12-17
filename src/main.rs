@@ -448,7 +448,11 @@ async fn run_loop(
     let mut last_tick = std::time::Instant::now();
     let mut last_anim_draw = std::time::Instant::now();
     let mut last_bg_draw = std::time::Instant::now();
+    let mut last_frame_draw = std::time::Instant::now()
+        .checked_sub(Duration::from_millis(32))
+        .unwrap_or_else(std::time::Instant::now);
     let mut dirty = true;
+    let mut mouse_coalesce_only = false;
 
     // 回放启动图形探测期间用户提前输入的普通事件
     for (i, ev) in initial_events.iter().enumerate() {
@@ -492,44 +496,56 @@ async fn run_loop(
                 let _ = execute!(io::stdout(), DisableMouseCapture);
             }
             dirty = true;
+            mouse_coalesce_only = false;
         }
 
         // 先非阻塞清空全部已到的 ACP、微信与 Worker 控制事件
         while let Ok(ev) = event_rx.try_recv() {
             app.handle_acp_event(ev);
             dirty = true;
+            mouse_coalesce_only = false;
         }
         while let Ok(ev) = wechat_rx.try_recv() {
             app.handle_wechat_event(ev);
             dirty = true;
+            mouse_coalesce_only = false;
         }
         while let Ok(call) = worker_call_rx.try_recv() {
             app.handle_worker_control_call(call);
             dirty = true;
+            mouse_coalesce_only = false;
         }
         while let Ok((bid, ev)) = worker_event_rx.try_recv() {
             app.handle_worker_acp_event(bid, ev);
             dirty = true;
+            mouse_coalesce_only = false;
         }
 
         if app.tick_timers() {
             dirty = true;
+            mouse_coalesce_only = false;
         }
 
-        if last_tick.elapsed() >= Duration::from_millis(80) {
+        let animating = app.is_generating() || app.connecting;
+        let has_bg = app.has_background_tasks();
+        if (animating || has_bg) && last_tick.elapsed() >= Duration::from_millis(80) {
             app.tick = app.tick.wrapping_add(1);
             last_tick = std::time::Instant::now();
         }
 
-        // 仅在有状态变化、动画帧间隔到达（>= 32ms）或后台任务节拍到期时重绘，消除生成期高频鼠标移动引发的无节流重绘风暴
-        let animating = app.is_generating() || app.connecting;
+        // 1. 鼠标高频滚轮/悬停/拖拽按 16ms（60 FPS）帧合并窗口节流，键盘与点击则立即渲染
+        let frame_elapsed = last_frame_draw.elapsed();
+        let mouse_throttled = dirty
+            && mouse_coalesce_only
+            && frame_elapsed < Duration::from_millis(16);
         let anim_due = animating && last_anim_draw.elapsed() >= Duration::from_millis(32);
-        let bg_tick_due = app.has_background_tasks()
-            && last_bg_draw.elapsed() >= Duration::from_millis(250);
-        if dirty || anim_due || bg_tick_due {
+        let bg_tick_due = has_bg && last_bg_draw.elapsed() >= Duration::from_millis(250);
+        if (dirty && !mouse_throttled) || anim_due || bg_tick_due {
             draw_frame(terminal, app, &mut image_presenter)?;
             dirty = false;
+            mouse_coalesce_only = false;
             let now = std::time::Instant::now();
+            last_frame_draw = now;
             if anim_due || animating {
                 last_anim_draw = now;
             }
@@ -546,10 +562,14 @@ async fn run_loop(
 
         // 事件驱动等待：同时监听终端输入、ACP 异步流与精确计算的定时唤醒（彻底空闲时 0 唤醒）
         let mut wait_delay = app.next_timer_delay();
+        if mouse_throttled {
+            let rem = Duration::from_millis(16).saturating_sub(frame_elapsed);
+            wait_delay = Some(wait_delay.map_or(rem, |cur| cur.min(rem)));
+        }
         if animating {
             let rem = Duration::from_millis(32).saturating_sub(last_anim_draw.elapsed());
             wait_delay = Some(wait_delay.map_or(rem, |cur| cur.min(rem)));
-        } else if app.has_background_tasks() {
+        } else if has_bg {
             let rem = Duration::from_millis(250).saturating_sub(last_bg_draw.elapsed());
             wait_delay = Some(wait_delay.map_or(rem, |cur| cur.min(rem)));
         }
@@ -576,18 +596,33 @@ async fn run_loop(
                         Event::Key(key) => {
                             app.handle_key_queued(*key, has_more_keys);
                             dirty = true;
+                            mouse_coalesce_only = false;
                         }
                         Event::Paste(text) => {
                             app.handle_paste(text.clone());
                             dirty = true;
+                            mouse_coalesce_only = false;
                         }
                         Event::Mouse(mouse) => {
+                            let is_high_freq = matches!(
+                                mouse.kind,
+                                crossterm::event::MouseEventKind::ScrollUp
+                                    | crossterm::event::MouseEventKind::ScrollDown
+                                    | crossterm::event::MouseEventKind::Moved
+                                    | crossterm::event::MouseEventKind::Drag(_)
+                            );
                             if app.handle_mouse(*mouse) {
+                                if !dirty {
+                                    mouse_coalesce_only = is_high_freq;
+                                } else if !is_high_freq {
+                                    mouse_coalesce_only = false;
+                                }
                                 dirty = true;
                             }
                         }
                         Event::Resize(_, _) => {
                             dirty = true;
+                            mouse_coalesce_only = false;
                         }
                         _ => {}
                     }
