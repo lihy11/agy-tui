@@ -109,6 +109,7 @@ impl App {
                     picker.kind,
                     PickerKind::Help
                         | PickerKind::Status
+                        | PickerKind::Usage
                         | PickerKind::Queue
                         | PickerKind::ToolLabels
                         | PickerKind::ThoughtDisplay
@@ -125,6 +126,7 @@ impl App {
                     picker.kind,
                     PickerKind::Help
                         | PickerKind::Status
+                        | PickerKind::Usage
                         | PickerKind::Queue
                         | PickerKind::ToolLabels
                         | PickerKind::ThoughtDisplay
@@ -227,13 +229,13 @@ impl App {
                     }
                 }
                 "model" => self.open_config_picker("model", "选择模型", PickerKind::Model),
-                s if s == "refresh_usage" || s.starts_with("quota:") => {
-                    self.request_quota_usage();
-                    self.open_status_picker();
-                    self.toast("正在刷新账号配额余量…", false);
-                }
                 _ => {}
             },
+            PickerKind::Usage => {
+                self.request_quota_usage();
+                self.open_usage_picker();
+                self.toast("正在刷新账号配额余量…", false);
+            }
             PickerKind::Queue => match item.id.as_str() {
                 "mode:queue" => self.set_queued_mode(QueuedMode::Queue),
                 "mode:steer" => self.set_queued_mode(QueuedMode::SendImmediately),
@@ -486,29 +488,6 @@ impl App {
     }
 
     pub(super) fn open_status_picker(&mut self) {
-        let items = self.build_status_picker_items();
-        self.picker = Some(PickerState::new(
-            PickerKind::Status,
-            "上下文与账号用量 (/usage)",
-            items,
-            0,
-        ));
-    }
-
-    /// 在收到异步配额回包后原地刷新已打开的状态弹窗条目，保留当前高亮行。
-    pub(super) fn refresh_status_picker(&mut self) {
-        let prev_sel = self.picker.as_ref().map_or(0, |p| p.selected);
-        let items = self.build_status_picker_items();
-        let sel = prev_sel.min(items.len().saturating_sub(1));
-        self.picker = Some(PickerState::new(
-            PickerKind::Status,
-            "上下文与账号用量 (/usage)",
-            items,
-            sel,
-        ));
-    }
-
-    fn build_status_picker_items(&self) -> Vec<PickerItem> {
         use crate::transcript::format_short;
         let used = self.transcript.context_used;
         let win = self.transcript.context_window;
@@ -528,7 +507,7 @@ impl App {
             .unwrap_or("未连接")
             .to_string();
 
-        let mut items = vec![
+        let items = vec![
             PickerItem::simple(
                 "compact",
                 "压缩上下文 (/compact)",
@@ -553,6 +532,40 @@ impl App {
             ),
             PickerItem::simple("copy_id", "复制完整会话 ID", sid, false),
         ];
+        self.picker = Some(PickerState::new(
+            PickerKind::Status,
+            "上下文与会话状态",
+            items,
+            0,
+        ));
+    }
+
+    /// 打开独立的账号配额与会话 Token 用量弹窗（`/usage`）。
+    pub(super) fn open_usage_picker(&mut self) {
+        let items = self.build_usage_picker_items();
+        let title = self.usage_picker_title();
+        self.picker = Some(PickerState::new(PickerKind::Usage, title, items, 0));
+    }
+
+    /// 在收到异步配额回包后原地刷新已打开的 `/usage` 弹窗条目，保留当前高亮行。
+    pub(super) fn refresh_usage_picker(&mut self) {
+        let prev_sel = self.picker.as_ref().map_or(0, |p| p.selected);
+        let items = self.build_usage_picker_items();
+        let sel = prev_sel.min(items.len().saturating_sub(1));
+        let title = self.usage_picker_title();
+        self.picker = Some(PickerState::new(PickerKind::Usage, title, items, sel));
+    }
+
+    fn usage_picker_title(&self) -> String {
+        match self.tier.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tier) => format!("账号配额与会话用量 (/usage) | {tier}"),
+            None => "账号配额与会话用量 (/usage)".to_string(),
+        }
+    }
+
+    fn build_usage_picker_items(&self) -> Vec<PickerItem> {
+        use crate::transcript::format_short;
+        let mut items = Vec::new();
 
         for (idx, b) in self.quota_buckets.iter().enumerate() {
             let id = if b.id.is_empty() {
@@ -573,7 +586,7 @@ impl App {
             } else if !reset.is_empty() {
                 format!("{reset} | 回车刷新")
             } else {
-                "回车刷新配额".to_string()
+                "额度充足 | 回车刷新".to_string()
             };
             items.push(PickerItem::simple(id, label, detail, false));
         }
@@ -582,19 +595,55 @@ impl App {
             if self.quota_loading {
                 items.push(PickerItem::simple(
                     "refresh_usage",
-                    "账号配额余量（正在查询…）",
+                    "正在查询账号配额余量…",
                     "正在执行 agy usage 获取最新模型额度",
                     false,
                 ));
             } else if let Some(err) = &self.quota_error {
                 items.push(PickerItem::simple(
                     "refresh_usage",
-                    "刷新账号配额余量 (/usage)",
-                    format!("查询失败：{err} | 回车重试"),
+                    "查询账号配额失败（回车重试）",
+                    err.clone(),
+                    false,
+                ));
+            } else {
+                items.push(PickerItem::simple(
+                    "refresh_usage",
+                    "查询账号配额余量（回车刷新）",
+                    "点击或按 Enter 获取最新 5 小时 / 周限额余量",
                     false,
                 ));
             }
         }
+
+        let used = self.transcript.context_used;
+        let win = self.transcript.context_window;
+        let pct = if win > 0 {
+            (used as f64 / win as f64) * 100.0
+        } else {
+            0.0
+        };
+        let denom = self.transcript.total_input + self.transcript.total_cached_read;
+        let hit = (self.transcript.total_cached_read * 100)
+            .checked_div(denom)
+            .unwrap_or(0);
+        items.push(PickerItem::simple(
+            "session_tokens",
+            format!(
+                "当前会话 Token  输入 {} / 输出 {} / 缓存 {}%",
+                format_short(self.transcript.total_input),
+                format_short(self.transcript.total_output),
+                hit
+            ),
+            format!(
+                "上下文 {}/{} ({:.1}%) | 模型 {}",
+                format_short(used),
+                format_short(win),
+                pct,
+                self.model_label()
+            ),
+            false,
+        ));
 
         items
     }

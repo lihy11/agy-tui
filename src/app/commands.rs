@@ -192,8 +192,11 @@ impl App {
                 }
                 true
             }
-            "usage" | "status" | "quota" => {
-                self.request_quota_usage();
+            "usage" | "quota" => {
+                self.handle_usage_command(arg);
+                true
+            }
+            "status" => {
                 self.open_status_picker();
                 true
             }
@@ -297,6 +300,12 @@ impl App {
             );
             self.open_theme_picker();
         }
+    }
+
+    /// 处理 `/usage` 命令：发起异步 `agy usage` 配额查询并打开独立用量弹窗。
+    fn handle_usage_command(&mut self, _arg: &str) {
+        self.request_quota_usage();
+        self.open_usage_picker();
     }
 
 

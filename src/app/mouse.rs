@@ -463,7 +463,6 @@ impl App {
         if rect_contains(self.last_hits.footer.usage_cell, col, row)
             || rect_contains(self.last_hits.sidebar.context_area, col, row)
         {
-            self.request_quota_usage();
             self.open_status_picker();
             return;
         }

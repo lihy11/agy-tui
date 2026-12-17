@@ -61,6 +61,7 @@ pub enum PickerKind {
     UserMessages,
     Theme,
     Status,
+    Usage,
     Help,
 }
 
@@ -259,11 +260,12 @@ pub fn draw_picker(
         return hits;
     }
 
-    // 搜索栏（Help / Status / Queue / ToolLabels / Wechat 不需要搜索栏）
+    // 搜索栏（Help / Status / Usage / Queue / ToolLabels / Wechat 不需要搜索栏）
     let no_search = matches!(
         picker.kind,
         PickerKind::Help
             | PickerKind::Status
+            | PickerKind::Usage
             | PickerKind::Queue
             | PickerKind::ToolLabels
             | PickerKind::ThoughtDisplay

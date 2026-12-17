@@ -192,9 +192,9 @@ impl App {
                 if self
                     .picker
                     .as_ref()
-                    .is_some_and(|p| p.kind == crate::ui::overlay::PickerKind::Status)
+                    .is_some_and(|p| p.kind == crate::ui::overlay::PickerKind::Usage)
                 {
-                    self.refresh_status_picker();
+                    self.refresh_usage_picker();
                 }
                 self.on_wechat_quota_updated();
             }

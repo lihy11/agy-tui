@@ -609,7 +609,7 @@ fn wechat_text_conversation_supports_model_workspace_new_resume_and_controls() {
     assert!(
         app.picker
             .as_ref()
-            .is_some_and(|p| p.kind == crate::ui::overlay::PickerKind::Status)
+            .is_some_and(|p| p.kind == crate::ui::overlay::PickerKind::Usage)
     );
     send_wx(&mut app, "/usage");
     assert!(matches!(acp_rx.try_recv().unwrap(), AcpCommand::FetchQuotaUsage));
