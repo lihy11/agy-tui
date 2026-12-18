@@ -162,9 +162,14 @@ pub(super) fn build_tool(
 
     let resolved_images = resolve_tool_images(explicit_images, read_path.as_deref(), output, raw_input);
     let image_badge = header_image_badge(&resolved_images, tool_labels);
+    let native_graphics = crate::term_image::detect_protocol().uses_native_graphics();
     let can_auto_preview_images = should_auto_preview_tool(status, &resolved_images);
-    let auto_show_images = can_auto_preview_images && !image_collapsed;
-    let show_header_expand_img = !expanded && can_auto_preview_images && image_collapsed;
+    // 仅在支持原生高清图形协议（Kitty / iTerm2 OSC 1337 / Sixel）的终端下默认展开工具内联小图；
+    // 在仅支持 Halfblock 字符半块的终端下默认收起 16×8 马赛克块，改为在标题行提供「打开原图」一键弹窗预览。
+    let auto_show_images = can_auto_preview_images && native_graphics && !image_collapsed;
+    let show_header_expand_img =
+        !expanded && can_auto_preview_images && native_graphics && image_collapsed;
+    let show_header_open_img = !expanded && can_auto_preview_images && !native_graphics;
 
     let has_detail = !computed_diffs.is_empty()
         || !resolved_images.is_empty()
@@ -208,7 +213,11 @@ pub(super) fn build_tool(
             stat_spans.push(Span::styled(range.clone(), theme::faint()));
         }
 
-    let expand_img_extra = if show_header_expand_img { 14 } else { 0 };
+    let expand_img_extra = if show_header_expand_img || show_header_open_img {
+        14
+    } else {
+        0
+    };
     let summary_room = usize::from(width)
         .saturating_sub(5 + stat_w + expand_img_extra)
         .max(8) as u16;
@@ -285,6 +294,7 @@ pub(super) fn build_tool(
     };
     header_spans.extend(stat_spans);
     let mut header_buttons = Vec::new();
+    let mut header_links = Vec::new();
     if show_header_expand_img {
         let mut cur_col: usize = header_spans.iter().map(|s| s.content.width()).sum();
         let sep = " · ";
@@ -301,13 +311,42 @@ pub(super) fn build_tool(
                 action: InlineAction::ToggleToolImages,
             });
         }
+    } else if show_header_open_img
+        && let Some(first_img) = resolved_images.first()
+    {
+        let mut cur_col: usize = header_spans.iter().map(|s| s.content.width()).sum();
+        let sep = " · ";
+        let lbl = tool_labels.open_image_label();
+        if cur_col + sep.width() + lbl.width() + fold_mark.width() <= usize::from(width) {
+            header_spans.push(Span::styled(sep, theme::faint()));
+            cur_col += sep.width();
+            let lw = lbl.width();
+            header_spans.push(Span::styled(lbl, theme::md_url()));
+            let cs = u16::try_from(cur_col).unwrap_or(u16::MAX);
+            let ce = u16::try_from(cur_col + lw).unwrap_or(u16::MAX);
+            if let Some(path) = first_img
+                .display_path
+                .clone()
+                .or_else(|| first_img.source.local_path().map(|p| p.to_string_lossy().into_owned()))
+            {
+                header_links.push((cs, ce, path));
+            } else {
+                header_buttons.push(InlineButton {
+                    col_start: cs,
+                    col_end: ce,
+                    action: InlineAction::OpenToolImage {
+                        image_index: first_img.explicit_index.unwrap_or(0),
+                    },
+                });
+            }
+        }
     }
     header_spans.push(Span::styled(fold_mark, theme::faint()));
 
     out.push(RenderRow {
         entry_id,
         spans: header_spans,
-        links: Vec::new(),
+        links: header_links,
         buttons: header_buttons,
         action: if has_detail { RowAction::Toggle } else { RowAction::None },
         copy_meta: RowCopyMeta::default(),

@@ -281,9 +281,30 @@ fn supports_iterm_inline_image() -> bool {
     if in_legacy_multiplexer() {
         return false;
     }
-    std::env::var("TERM_PROGRAM")
-        .map(|p| matches!(p.as_str(), "iTerm.app"))
-        .unwrap_or(false)
+    if let Ok(forced) = std::env::var("AGY_TUI_IMAGE_PROTOCOL") {
+        let lower = forced.trim().to_ascii_lowercase();
+        if lower == "iterm" || lower == "iterm2" || lower == "osc1337" {
+            return true;
+        }
+        if lower == "halfblock" {
+            return false;
+        }
+    }
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var("TERM_PROGRAM")
+            .map(|p| {
+                matches!(
+                    p.trim().to_ascii_lowercase().as_str(),
+                    "iterm.app" | "vscode" | "warpterminal" | "hyper" | "tabby"
+                )
+            })
+            .unwrap_or(false)
+    }
 }
 
 fn supports_sixel_env() -> bool {

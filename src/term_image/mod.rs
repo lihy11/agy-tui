@@ -536,7 +536,7 @@ mod tests {
             "native image placements must be suppressed while modal picker is open"
         );
 
-        // 5. Halfblock 模式下工具条显示图片尺寸元信息与半块像素行
+        // 5. Halfblock 模式下工具条默认紧凑显示图片尺寸徽标与「打开原图」入口，点击展开工具后显示半块像素行
         probe::test_override::set(Some(ImageProtocol::Halfblock));
         tool_app.handle_key(crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Esc,
@@ -555,7 +555,22 @@ mod tests {
             text.push('\n');
         }
         assert!(text.contains("PNG 160×96"), "missing image size badge:\n{text}");
-        assert!(text.contains('▀'), "missing halfblock pixels in tool card:\n{text}");
+        assert!(text.contains("打开原图"), "missing compact open-image action:\n{text}");
+
+        tool_app.transcript.toggle_entry(gen_id);
+        wide.draw(|f| tool_app.render(f)).unwrap();
+        let buf_exp = wide.backend().buffer();
+        let mut text_exp = String::new();
+        for y in 0..36u16 {
+            let mut x = 0u16;
+            while x < 100 {
+                let sym = buf_exp[(x, y)].symbol();
+                text_exp.push_str(sym);
+                x += u16::try_from(sym.width()).unwrap_or(1).max(1);
+            }
+            text_exp.push('\n');
+        }
+        assert!(text_exp.contains('▀'), "missing halfblock pixels in expanded tool card:\n{text_exp}");
 
         probe::test_override::set(None);
     }

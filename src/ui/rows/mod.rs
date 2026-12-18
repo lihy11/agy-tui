@@ -1001,10 +1001,11 @@ fn is_compact_process_entry(entry: &Entry, transcript: &Transcript) -> bool {
             image_collapsed,
             ..
         } => {
+            let native_graphics = crate::term_image::detect_protocol().uses_native_graphics();
             !crate::transcript::is_question_tool(name, kind)
                 && !*expanded
                 && !transcript.is_read_group_expanded(entry.id)
-                && (images.is_empty() || *image_collapsed)
+                && (!native_graphics || images.is_empty() || *image_collapsed)
         }
         _ => false,
     }

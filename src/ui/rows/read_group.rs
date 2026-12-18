@@ -483,7 +483,10 @@ mod tests {
         assert!(!screen.contains("探索 "), "single text read + image read must not group:\n{screen}");
         assert!(screen.contains("读取 · main.rs"));
         assert!(screen.contains("读取 · preview.png"));
-        assert!(screen.contains('▀'), "image read thumbnail must still render");
+        assert!(
+            screen.contains("打开原图"),
+            "halfblock mode should show compact open-image action instead of blurry inline mosaic:\n{screen}"
+        );
 
         term_image::probe::test_override::set(None);
     }

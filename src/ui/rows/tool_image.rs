@@ -569,17 +569,19 @@ mod tests {
 
         let mut term = Terminal::new(TestBackend::new(96, 28)).unwrap();
 
-        // 1. 默认态：read_file 读图工具直接展示紧凑小图，且去重为 1 张图
+        // 1. Halfblock 字符模式下：默认收起 16×8 糊马赛克块，仅在单行标题展示尺寸徽标与「打开原图」入口
         term.draw(|f| app.render(f)).unwrap();
-        let initial = read_screen(&term);
-        assert!(initial.contains("PNG 160×96"), "header should show single image badge:\n{initial}");
-        assert!(!initial.contains("2 张图片"), "base64 + read_path must deduplicate:\n{initial}");
-        assert!(initial.contains("▴ 收起小图"), "default read-image tool should show collapse button:\n{initial}");
-        assert!(initial.contains('▀'), "default read-image tool should render thumbnail:\n{initial}");
+        let initial_hb = read_screen(&term);
+        assert!(initial_hb.contains("PNG 160×96"), "header should show single image badge:\n{initial_hb}");
+        assert!(!initial_hb.contains("2 张图片"), "base64 + read_path must deduplicate:\n{initial_hb}");
+        assert!(initial_hb.contains("打开原图"), "halfblock mode should offer direct modal open action:\n{initial_hb}");
+        assert!(!initial_hb.contains('▀'), "halfblock mode must not auto-expand blurry inline mosaic:\n{initial_hb}");
 
-        // 2. Kitty 协议下产出高清放置
+        // 2. 原生图形协议（Kitty / iTerm2）下：默认展示高清小图并产出 ToolInline 放置
         term_image::probe::test_override::set(Some(ImageProtocol::Kitty));
         term.draw(|f| app.render(f)).unwrap();
+        let native_initial = read_screen(&term);
+        assert!(native_initial.contains("▴ 收起小图"), "native protocol should show collapse button:\n{native_initial}");
         assert_eq!(
             app.last_hits
                 .image_placements
@@ -589,9 +591,7 @@ mod tests {
             1
         );
 
-        // 3. 点击「▾ 收起小图」收起并在标题行出现「▸ 展开小图」
-        term_image::probe::test_override::set(Some(ImageProtocol::Halfblock));
-        term.draw(|f| app.render(f)).unwrap();
+        // 3. 点击「▴ 收起小图」收起并在标题行出现「展开小图」
         let (&btn_row, (_, btns)) = app
             .last_hits
             .inline_buttons
@@ -617,9 +617,15 @@ mod tests {
         term.draw(|f| app.render(f)).unwrap();
         let collapsed = read_screen(&term);
         assert!(collapsed.contains("展开小图"), "collapsed header should show expand button:\n{collapsed}");
-        assert!(!collapsed.contains('▀'), "collapsed read-image tool must hide thumbnail:\n{collapsed}");
+        assert!(
+            app.last_hits
+                .image_placements
+                .iter()
+                .all(|p| !p.slot_key.starts_with("tool:")),
+            "collapsed read-image tool must hide native placement"
+        );
 
-        // 4. 点击标题行「▸ 展开小图」重新展开小图
+        // 4. 点击标题行「展开小图」重新展开高清小图
         let (&reopen_row, (_, reopen_btns)) = app
             .last_hits
             .inline_buttons
@@ -643,8 +649,15 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         term.draw(|f| app.render(f)).unwrap();
-        let reopened = read_screen(&term);
-        assert!(reopened.contains('▀'), "re-expanded read-image tool should render thumbnail:\n{reopened}");
+        assert_eq!(
+            app.last_hits
+                .image_placements
+                .iter()
+                .filter(|p| p.slot_key.starts_with("tool:") && p.kind == PlacementKind::ToolInline)
+                .count(),
+            1,
+            "re-expanded read-image tool should restore native placement"
+        );
 
         let _ = std::fs::remove_file(tmp);
         term_image::probe::test_override::set(None);
