@@ -26,6 +26,10 @@ pub use types::*;
 
 enum PendingKind {
     Initialize,
+    Authenticate {
+        agent_name: String,
+        agent_version: String,
+    },
     NewSession,
     LoadSession { session_id: String },
     ListSessions,
@@ -70,6 +74,27 @@ impl AcpClient {
         extra_env: Vec<(String, String)>,
         event_tx: mpsc::UnboundedSender<AcpEvent>,
     ) -> Result<Self> {
+        Self::spawn_with_options(program, args, cwd, extra_env, None, event_tx)
+    }
+
+    /// 【ACP 客户端】【带环境变量与认证方式启动后端】启动 ACP 子进程，并在握手后按需自动执行 `authenticate`。
+    pub fn spawn_with_options(
+        program: String,
+        args: Vec<String>,
+        cwd: String,
+        extra_env: Vec<(String, String)>,
+        auth_method: Option<String>,
+        event_tx: mpsc::UnboundedSender<AcpEvent>,
+    ) -> Result<Self> {
+        let auth_method = auth_method
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        let has_explicit_app_data_dir = args.iter().any(|arg| {
+            arg == "--app-data-dir"
+                || arg == "--app_data_dir"
+                || arg.starts_with("--app-data-dir=")
+                || arg.starts_with("--app_data_dir=")
+        });
         let mut command = Command::new(&program);
         command
             .args(&args)
@@ -79,6 +104,9 @@ impl AcpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if has_explicit_app_data_dir {
+            command.env_remove("ANTIGRAVITY_APP_DATA_DIR");
+        }
         // Unix 下通过 setsid 让 ACP 后端及其派生的后台命令脱离控制终端 /dev/tty，
         // 防止后台子进程访问或争抢前端 TUI 的键盘与鼠标输入流。
         #[cfg(unix)]
@@ -317,11 +345,17 @@ impl AcpClient {
                                 let _ = send_json(&mut writer, &resp).await;
                             }
                             AcpCommand::FetchQuotaUsage => {
-                                spawn_quota_usage_query(
-                                    program.clone(),
-                                    cwd.clone(),
-                                    event_tx.clone(),
-                                );
+                                if auth_method.as_deref() == Some("gemini-api-key") {
+                                    let _ = event_tx.send(AcpEvent::QuotaUsageUpdated(Err(
+                                        "当前为 API Key 模式，不支持账号 /usage 配额查询".into(),
+                                    )));
+                                } else {
+                                    spawn_quota_usage_query(
+                                        program.clone(),
+                                        cwd.clone(),
+                                        event_tx.clone(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -337,8 +371,10 @@ impl AcpClient {
                                 };
                                 handle_incoming(
                                     &msg,
+                                    &mut next_id,
                                     &mut pending,
                                     &mut legacy_model_option,
+                                    auth_method.as_deref(),
                                     &mut writer,
                                     &event_tx,
                                 )
@@ -492,8 +528,10 @@ fn spawn_quota_usage_query(
 
 async fn handle_incoming(
     msg: &Value,
+    next_id: &mut u64,
     pending: &mut HashMap<u64, PendingKind>,
     legacy_model_option: &mut Option<ConfigOption>,
+    auth_method: Option<&str>,
     writer: &mut tokio::process::ChildStdin,
     event_tx: &mpsc::UnboundedSender<AcpEvent>,
 ) {
@@ -548,6 +586,36 @@ async fn handle_incoming(
                         .unwrap_or("ACP Agent")
                         .to_string();
                     let agent_version = info["version"].as_str().unwrap_or("").to_string();
+                    if let Some(method_id) = auth_method {
+                        let auth_id = *next_id;
+                        *next_id += 1;
+                        pending.insert(
+                            auth_id,
+                            PendingKind::Authenticate {
+                                agent_name,
+                                agent_version,
+                            },
+                        );
+                        let auth_req = json!({
+                            "jsonrpc": "2.0",
+                            "id": auth_id,
+                            "method": "authenticate",
+                            "params": { "methodId": method_id }
+                        });
+                        if send_json(writer, &auth_req).await.is_err() {
+                            let _ = event_tx.send(AcpEvent::Error("发送 ACP 认证请求失败".into()));
+                        }
+                    } else {
+                        let _ = event_tx.send(AcpEvent::Initialized {
+                            agent_name,
+                            agent_version,
+                        });
+                    }
+                }
+                PendingKind::Authenticate {
+                    agent_name,
+                    agent_version,
+                } => {
                     let _ = event_tx.send(AcpEvent::Initialized {
                         agent_name,
                         agent_version,

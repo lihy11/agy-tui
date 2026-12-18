@@ -80,6 +80,18 @@ struct Cli {
     #[arg(long, default_value = "agy acp")]
     cmd: String,
 
+    /// ACP 握手后自动调用的认证方式（如 gemini-api-key）
+    #[arg(long = "auth-method")]
+    auth_method: Option<String>,
+
+    /// 启动新会话或恢复会话时默认切换的模型 ID（如 gemini-4-argon）
+    #[arg(long)]
+    model: Option<String>,
+
+    /// 本次启动默认思考等级（如 low / medium / high / xhigh，不改写本地 prefs.json）
+    #[arg(long)]
+    effort: Option<String>,
+
     /// 会话工作目录（默认当前目录）
     #[arg(long)]
     cwd: Option<PathBuf>,
@@ -155,18 +167,27 @@ async fn main() -> Result<()> {
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AcpEvent>();
     let (program, args) = parse_command(&cli.cmd);
-    let local_agy = !cli.demo && args.first().is_some_and(|arg| arg == "acp")
-        && std::path::Path::new(&program).file_name().and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("agy.exe"));
+    let local_agy = !cli.demo
+        && args.first().is_some_and(|arg| arg == "acp")
+        && std::path::Path::new(&program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("agy")
+                    || name.eq_ignore_ascii_case("agy.exe")
+                    || name.eq_ignore_ascii_case("agycli")
+            });
+    let app_data_dir_arg = extract_app_data_dir_arg(&args);
     let client = if cli.demo {
         None
     } else {
         update::spawn_startup_update_check(event_tx.clone());
-        Some(AcpClient::spawn_with_env(
+        Some(AcpClient::spawn_with_options(
             program,
             args,
             cwd.clone(),
             primary_env,
+            cli.auth_method.clone(),
             event_tx,
         )?)
     };
@@ -180,6 +201,7 @@ async fn main() -> Result<()> {
     if let Some(srv) = &worker_ctl {
         app.workers.configure(
             cli.cmd.clone(),
+            cli.auth_method.clone(),
             srv.addr.clone(),
             srv.token.clone(),
             worker_event_tx,
@@ -192,8 +214,14 @@ async fn main() -> Result<()> {
         .and_then(ToolLabelStyle::parse)
         .unwrap_or(prefs.tool_labels);
     app.apply_display_prefs(prefs.thought_compact, prefs.todos_compact);
-    app.preferred_thought_level = prefs.thought_level.clone();
-    if local_agy && let Some(root) = paths::agy_brain_dir() { app.subagents.enable_local(root); }
+    app.persisted_thought_level = prefs.thought_level.clone();
+    app.preferred_thought_level = cli.effort.clone().or(prefs.thought_level);
+    app.preferred_model = cli.model.clone();
+    if local_agy
+        && let Some(root) = paths::agy_brain_dir_for(app_data_dir_arg.as_deref())
+    {
+        app.subagents.enable_local(root);
+    }
 
     // 2. 按配置异步启动微信接入守护（不阻塞终端初始化与首帧渲染）
     let (wechat_tx, mut wechat_rx) = mpsc::unbounded_channel::<WechatEvent>();
@@ -740,4 +768,20 @@ fn parse_command(raw: &str) -> (String, Vec<String>) {
         program
     };
     (program, parts)
+}
+
+fn extract_app_data_dir_arg(args: &[String]) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--app-data-dir" || arg == "--app_data_dir" {
+            return iter.next().cloned();
+        }
+        if let Some(val) = arg
+            .strip_prefix("--app-data-dir=")
+            .or_else(|| arg.strip_prefix("--app_data_dir="))
+        {
+            return Some(val.to_string());
+        }
+    }
+    None
 }

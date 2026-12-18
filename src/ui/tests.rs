@@ -750,5 +750,50 @@ fn completion_menu_supports_slash_commands_hash_skills_and_at_files() {
     ));
     assert_eq!(app.editor.text(), "请使用 #demo-skill ");
 
+    // 3. 测试 /rename、/diff、/skills、/agents、/mcp 斜杠命令
+    app.submit_text("/rename 自定义会话新标题".into());
+    assert_eq!(app.transcript.title.as_deref(), Some("自定义会话新标题"));
+
+    app.submit_text("/diff".into());
+    assert!(
+        app.picker
+            .as_ref()
+            .is_some_and(|p| p.kind == crate::ui::overlay::PickerKind::Diff && !p.items.is_empty()),
+        "/diff should open Diff picker with session diffs"
+    );
+    app.picker = None;
+
+    app.editor.clear();
+    app.submit_text("/skills demo-skill".into());
+    assert!(
+        app.picker
+            .as_ref()
+            .is_some_and(|p| p.kind == crate::ui::overlay::PickerKind::Skills),
+        "/skills should open Skills picker"
+    );
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    assert_eq!(app.editor.text(), "#demo-skill ");
+
+    app.submit_text("/agents".into());
+    assert!(
+        app.picker
+            .as_ref()
+            .is_some_and(|p| p.kind == crate::ui::overlay::PickerKind::Agents && p.items.len() >= 3),
+        "/agents should open Agents picker"
+    );
+    app.picker = None;
+
+    app.submit_text("/mcp".into());
+    assert!(
+        app.picker
+            .as_ref()
+            .is_some_and(|p| p.kind == crate::ui::overlay::PickerKind::Mcp && !p.items.is_empty()),
+        "/mcp should open Mcp picker"
+    );
+    app.picker = None;
+
     let _ = std::fs::remove_dir_all(&root);
 }

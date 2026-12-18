@@ -112,8 +112,28 @@ impl App {
                 }
                 true
             }
-            "resume" => {
+            "resume" | "switch" | "conversation" => {
                 self.open_resume_picker();
+                true
+            }
+            "rename" | "title" => {
+                self.handle_rename_command(arg);
+                true
+            }
+            "diff" | "diffs" => {
+                self.open_diff_picker();
+                true
+            }
+            "skills" | "skill" => {
+                self.handle_skills_command(arg);
+                true
+            }
+            "agents" | "agent" | "subagents" => {
+                self.open_agents_picker();
+                true
+            }
+            "mcp" | "mcps" => {
+                self.handle_mcp_command(arg);
                 true
             }
             "new" | "clear" => {
@@ -306,6 +326,90 @@ impl App {
     fn handle_usage_command(&mut self, _arg: &str) {
         self.request_quota_usage();
         self.open_usage_picker();
+    }
+
+    /// 处理 `/rename <新名称>` 命令：更新当前会话标题并同步刷新最近会话列表。
+    fn handle_rename_command(&mut self, arg: &str) {
+        let new_title = arg.trim();
+        if new_title.is_empty() {
+            let cur = self
+                .transcript
+                .title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("未命名会话");
+            self.toast(format!("当前会话标题：{cur}（用法：/rename <新标题>）"), false);
+            return;
+        }
+        self.transcript.title = Some(new_title.to_string());
+        if let Some(sid) = self.transcript.session_id.as_deref() {
+            for s in &mut self.recent_sessions {
+                if s.session_id == sid {
+                    s.title = new_title.to_string();
+                }
+            }
+        }
+        self.toast(format!("已将会话重命名为：{new_title}"), false);
+    }
+
+    /// 处理 `/skills [reload]` 命令：无参打开 Skills 浏览与调用弹窗，`reload` 强制重新扫描磁盘 Skills。
+    fn handle_skills_command(&mut self, arg: &str) {
+        if arg.trim().eq_ignore_ascii_case("reload") {
+            self.completion_cache.invalidate();
+            let count = self.completion_cache.skills_for(&self.cwd).len();
+            self.toast(format!("已重新扫描加载 Skills（共 {count} 个）"), false);
+            return;
+        }
+        self.open_skills_picker(arg.trim());
+    }
+
+    /// 处理 `/mcp [list|enable <name>|disable <name>|remove <name>]` 命令。
+    fn handle_mcp_command(&mut self, arg: &str) {
+        let mut parts = arg.split_whitespace();
+        let sub = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        if matches!(
+            sub.to_ascii_lowercase().as_str(),
+            "enable" | "disable" | "remove"
+        ) && !target.is_empty()
+        {
+            let sub_lower = sub.to_ascii_lowercase();
+            let output = std::process::Command::new("agy")
+                .args(["mcp", &sub_lower, target])
+                .stdin(std::process::Stdio::null())
+                .output();
+            match output {
+                Ok(out) if out.status.success() => {
+                    let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    self.toast(
+                        if msg.is_empty() {
+                            format!("已执行 agy mcp {sub_lower} {target}")
+                        } else {
+                            msg
+                        },
+                        false,
+                    );
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let out_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let msg = if !err.is_empty() { err } else { out_s };
+                    self.toast(
+                        if msg.is_empty() {
+                            format!("agy mcp {sub_lower} {target} 执行失败")
+                        } else {
+                            msg
+                        },
+                        true,
+                    );
+                }
+                Err(e) => {
+                    self.toast(format!("无法调用 agy mcp：{e}"), true);
+                }
+            }
+            return;
+        }
+        self.open_mcp_picker();
     }
 
 
@@ -539,6 +643,7 @@ impl App {
         // 2. 主后端修改思考等级时写入本地持久化偏好，避免重启/新会话重复选择
         if is_thought && self.active_backend_id == 0 && !value.trim().is_empty() {
             self.preferred_thought_level = Some(value.to_string());
+            self.persisted_thought_level = Some(value.to_string());
             self.last_auto_applied_thought = self.current_session_model_key();
             self.save_prefs();
         }
@@ -564,6 +669,66 @@ impl App {
             .map(|c| c.current_value.clone())
             .unwrap_or_else(|| self.fallback_model_name.clone());
         Some((sid, model))
+    }
+
+    /// 在主后端会话首次就绪时，按 CLI `--model` 自动切换默认模型（同一会话仅尝试一次）。
+    ///
+    /// 返回:
+    /// - 若发出了模型切换请求返回 `true`（待服务端回推 `ConfigUpdated` 后再同步思考等级），否则返回 `false`
+    pub(super) fn apply_preferred_model_if_needed(&mut self) -> bool {
+        if self.active_backend_id != 0 {
+            return false;
+        }
+        let Some(pref) = self
+            .preferred_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let Some(sid) = self.transcript.session_id.clone() else {
+            return false;
+        };
+        if self.last_auto_applied_model.as_deref() == Some(sid.as_str()) {
+            return false;
+        }
+        let Some(opt) = self
+            .config_options
+            .iter()
+            .find(|c| c.id == "model" || c.category == "model")
+        else {
+            return false;
+        };
+        let matched = opt
+            .options
+            .iter()
+            .find(|o| o.value == pref)
+            .or_else(|| {
+                opt.options.iter().find(|o| {
+                    o.value.eq_ignore_ascii_case(pref) || o.name.eq_ignore_ascii_case(pref)
+                })
+            })
+            .map(|o| o.value.clone());
+        let Some(target_value) = matched else {
+            self.last_auto_applied_model = Some(sid);
+            return false;
+        };
+        let config_id = opt.id.clone();
+        let already_set = opt.current_value == target_value;
+        self.last_auto_applied_model = Some(sid.clone());
+        if already_set {
+            return false;
+        }
+        if let Some(client) = &self.client {
+            client.send(AcpCommand::SetConfigOption {
+                session_id: sid,
+                config_id,
+                value: target_value,
+            });
+            return true;
+        }
+        false
     }
 
     /// 在主后端会话就绪或模型切换回推配置后，自动应用用户持久化的思考等级偏好（同一会话+模型仅尝试一次）。

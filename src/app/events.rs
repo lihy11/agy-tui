@@ -79,7 +79,7 @@ impl App {
                     self.toast(format!("已恢复会话 #{}", short_id(&session_id)), false);
                     self.auto_follow = true;
                 }
-                if has_new_config {
+                if has_new_config && !self.apply_preferred_model_if_needed() {
                     self.apply_preferred_thought_level_if_needed();
                 }
                 if let Some(client) = &self.client {

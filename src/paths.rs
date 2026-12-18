@@ -201,12 +201,22 @@ pub fn git_branch_in(dir: &Path) -> Option<String> {
     None
 }
 
+/// 返回指定 `app_data_dir` 对应的本地会话脑目录（仅用于只读观察子代理与父会话 `transcript.jsonl`，绝不写入）。
+pub fn agy_brain_dir_for(app_data_dir: Option<&str>) -> Option<PathBuf> {
+    let dir_name = app_data_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("antigravity-cli");
+    home_dir().map(|h| h.join(".gemini").join(dir_name).join("brain"))
+}
+
 /// 返回 agy 本地会话脑目录（仅用于只读观察子代理与父会话 `transcript.jsonl`，绝不写入）。
 ///
 /// 返回:
 /// - 默认路径 `~/.gemini/antigravity-cli/brain`
+#[allow(dead_code)]
 pub fn agy_brain_dir() -> Option<PathBuf> {
-    home_dir().map(|h| h.join(".gemini").join("antigravity-cli").join("brain"))
+    agy_brain_dir_for(None)
 }
 
 /// 校验会话或子代理 ID 是否安全（禁止路径分隔符、相对跳转与控制字符）。

@@ -236,6 +236,71 @@ impl App {
                 self.open_usage_picker();
                 self.toast("正在刷新账号配额余量…", false);
             }
+            PickerKind::Diff => {
+                if item.id == "expand_all" {
+                    for e in &mut self.transcript.entries {
+                        if let crate::transcript::EntryKind::Tool {
+                            diffs, expanded, ..
+                        } = &mut e.kind
+                            && !diffs.is_empty()
+                        {
+                            *expanded = true;
+                            self.transcript.expanded_turn_groups.insert(e.id);
+                        }
+                    }
+                    self.toast("已展开当前会话全部文件 Diff 详情", false);
+                } else if let Some(eid_str) = item.id.strip_prefix("entry:")
+                    && let Ok(eid) = eid_str.parse::<u64>()
+                {
+                    self.transcript.set_entry_expanded(eid, true);
+                    if let Some(&target_row) = self.last_hits.entry_starts.get(&eid) {
+                        self.auto_follow = false;
+                        self.scroll = target_row;
+                    }
+                    self.toast(format!("已定位并展开变更：{}", item.label), false);
+                } else if let Some(path) = item.id.strip_prefix("git:") {
+                    clipboard::copy_text(path);
+                    self.toast(format!("已复制文件路径：{path}"), false);
+                }
+            }
+            PickerKind::Skills => {
+                if item.id == "reload" {
+                    self.completion_cache.invalidate();
+                    let count = self.completion_cache.skills_for(&self.cwd).len();
+                    self.toast(format!("已重新扫描加载 Skills（共 {count} 个）"), false);
+                } else if let Some(skill_name) = item.id.strip_prefix("skill:") {
+                    let token = format!("#{skill_name} ");
+                    for ch in token.chars() {
+                        self.editor.insert_char(ch);
+                    }
+                    self.toast(format!("已插入 #{skill_name}，可继续输入指令后发送"), false);
+                }
+            }
+            PickerKind::Agents => {
+                if let Some(eid_str) = item.id.strip_prefix("subagent:")
+                    && let Ok(eid) = eid_str.parse::<u64>()
+                {
+                    self.transcript.set_entry_expanded(eid, true);
+                    if let Some(&target_row) = self.last_hits.entry_starts.get(&eid) {
+                        self.auto_follow = false;
+                        self.scroll = target_row;
+                    }
+                    self.toast(format!("已跳转到子代理：{}", item.label), false);
+                } else if let Some(slot_key) = item.id.strip_prefix("worker:") {
+                    self.switch_or_load_session(slot_key.to_string());
+                } else if let Some(agent_name) = item.id.strip_prefix("builtin:") {
+                    clipboard::copy_text(agent_name);
+                    self.toast(format!("已复制 Agent 名称：{agent_name}"), false);
+                }
+            }
+            PickerKind::Mcp => {
+                if item.id == "refresh" {
+                    self.open_mcp_picker();
+                } else if let Some(server_name) = item.id.strip_prefix("mcp:") {
+                    clipboard::copy_text(server_name);
+                    self.toast(format!("已复制 MCP 服务名：{server_name}"), false);
+                }
+            }
             PickerKind::Queue => match item.id.as_str() {
                 "mode:queue" => self.set_queued_mode(QueuedMode::Queue),
                 "mode:steer" => self.set_queued_mode(QueuedMode::SendImmediately),
@@ -872,4 +937,334 @@ impl App {
         ));
     }
 
+    /// 打开 `/diff` 文件变更汇总弹窗：列出当前会话所有工具修改及工作区未提交 Git 变更，回车直接跳转并展开对应 Diff。
+    pub(super) fn open_diff_picker(&mut self) {
+        let mut items = Vec::new();
+        let mut total_added = 0usize;
+        let mut total_removed = 0usize;
+        let mut tool_diff_count = 0usize;
+
+        for e in self.transcript.entries.iter().rev() {
+            if let crate::transcript::EntryKind::Tool {
+                title,
+                diffs,
+                expanded,
+                ..
+            } = &e.kind
+                && !diffs.is_empty()
+            {
+                let mut entry_add = 0usize;
+                let mut entry_rem = 0usize;
+                for (idx, d) in diffs.iter().enumerate() {
+                    let comp = self.md_cache.compute_diff(e.id, idx, d);
+                    entry_add += comp.added;
+                    entry_rem += comp.removed;
+                }
+                total_added += entry_add;
+                total_removed += entry_rem;
+                tool_diff_count += 1;
+
+                let first_path = diffs
+                    .first()
+                    .map(|d| d.path.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(title.as_str());
+                let short_name = std::path::Path::new(first_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(first_path);
+                let label = if diffs.len() > 1 {
+                    format!("{short_name} 等 {} 个文件  (+{entry_add} -{entry_rem})", diffs.len())
+                } else {
+                    format!("{short_name}  (+{entry_add} -{entry_rem})")
+                };
+                let state_tag = if *expanded { "已展开" } else { "Enter 跳转并展开" };
+                let detail = format!("{first_path} · {state_tag}");
+                items.push(PickerItem::simple(
+                    format!("entry:{}", e.id),
+                    label,
+                    detail,
+                    *expanded,
+                ));
+            }
+        }
+
+        if tool_diff_count > 1 {
+            items.insert(
+                0,
+                PickerItem::simple(
+                    "expand_all",
+                    format!("展开全部 {tool_diff_count} 处工具 Diff 明细"),
+                    format!("当前会话累计变更：+{total_added} -{total_removed} 行"),
+                    false,
+                ),
+            );
+        }
+
+        // 补充读取当前工作区 git status --short 未提交变更
+        if let Ok(out) = std::process::Command::new("git")
+            .args(["-C", &self.cwd, "status", "--short", "--untracked-files=no"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines().take(24) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let status_code = trimmed.get(..2).unwrap_or("M").trim();
+                let rel_path = trimmed.get(2..).unwrap_or(trimmed).trim();
+                items.push(PickerItem::simple(
+                    format!("git:{rel_path}"),
+                    format!("[Git {status_code}] {rel_path}"),
+                    "工作区未提交文件变更（Enter 复制路径）".to_string(),
+                    false,
+                ));
+            }
+        }
+
+        if items.is_empty() {
+            self.toast("当前会话与 Git 工作区暂无文件变更记录", false);
+            return;
+        }
+
+        let title = if tool_diff_count > 0 {
+            format!(
+                "文件变更汇总 (/diff) · {tool_diff_count} 处修改 (+{total_added} -{total_removed})"
+            )
+        } else {
+            "Git 工作区文件变更 (/diff)".to_string()
+        };
+        self.picker = Some(PickerState::new(PickerKind::Diff, title, items, 0));
+    }
+
+    /// 打开 `/skills` 浏览与调用弹窗：展示本地工作区、插件与内置的全部 Skills，回车直接插入 `#skill`。
+    pub(super) fn open_skills_picker(&mut self, initial_query: &str) {
+        let discovered = self.completion_cache.skills_for(&self.cwd).to_vec();
+        let mut items = Vec::with_capacity(discovered.len() + 1);
+        for sk in &discovered {
+            let path_str = sk.path.to_string_lossy();
+            let scope = if path_str.contains("/builtin/skills/") {
+                "内置"
+            } else if path_str.contains("/plugins/") {
+                "插件"
+            } else if path_str.starts_with(&self.cwd) {
+                "工作区"
+            } else {
+                "全局"
+            };
+            let desc = if sk.description.is_empty() {
+                path_str.into_owned()
+            } else {
+                sk.description.clone()
+            };
+            items.push(PickerItem::simple(
+                format!("skill:{}", sk.name),
+                format!("#{}  [{scope}]", sk.name),
+                desc,
+                false,
+            ));
+        }
+        items.push(PickerItem::simple(
+            "reload",
+            "重新扫描加载磁盘 Skills (/skills reload)",
+            "清除 30 秒缓存并立即重扫工作区与全局 Skills 目录",
+            false,
+        ));
+        let mut state = PickerState::new(
+            PickerKind::Skills,
+            format!("可用 Skills (/skills) · 共 {} 项（Enter 插入到输入框）", discovered.len()),
+            items,
+            0,
+        );
+        if !initial_query.is_empty() {
+            state.query = initial_query.to_string();
+        }
+        self.picker = Some(state);
+    }
+
+    /// 打开 `/agents` 弹窗：汇总展示当前会话活跃/已完成子代理、并行 Worker 与内置可用子代理类型。
+    pub(super) fn open_agents_picker(&mut self) {
+        let mut items = Vec::new();
+
+        // 1. 当前会话中的子代理调用记录
+        for agent in self.subagents.agents.iter().rev() {
+            let phase_lbl = agent.phase.label_styled(self.tool_labels);
+            let elapsed = agent.elapsed_label();
+            let label = if elapsed.is_empty() {
+                format!("[{phase_lbl}] {}", agent.role_label())
+            } else {
+                format!("[{phase_lbl} · {elapsed}] {}", agent.role_label())
+            };
+            let detail = {
+                let d = agent.details();
+                if d.is_empty() {
+                    "按 Enter 跳转到时间线对应子代理卡片并展开详情".to_string()
+                } else {
+                    format!("{} · Enter 跳转展开", d.join(" · "))
+                }
+            };
+            items.push(PickerItem::simple(
+                format!("subagent:{}", agent.entry_id),
+                label,
+                detail,
+                !agent.phase.finished(),
+            ));
+        }
+
+        // 2. 并行 Worker 会话
+        for w in self.build_sidebar_workers() {
+            let badge = if w.closed {
+                "已关闭"
+            } else {
+                w.status.badge_label()
+            };
+            let role_tag = w
+                .role
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            let action_desc = w
+                .current_action
+                .as_deref()
+                .unwrap_or("空闲就绪");
+            items.push(PickerItem::simple(
+                format!("worker:{}", w.slot_key),
+                format!("[Worker · {badge}] {}{role_tag}", w.name),
+                format!("{} · {} · {action_desc} · Enter 切换到该 Worker 会话", w.acp_label, w.model_label),
+                w.is_current,
+            ));
+        }
+
+        // 3. 内置标准子代理类型说明
+        for (name, role, desc) in [
+            (
+                "self",
+                "内置全功能子代理 (self)",
+                "继承主 Agent 完整工具、系统提示词与模型的独立上下文子代理",
+            ),
+            (
+                "research",
+                "只读研究子代理 (research)",
+                "只读沙箱子代理，专用于大规模代码检索、文件阅读与调研汇总",
+            ),
+            (
+                "image-generator",
+                "图像生成与编辑子代理 (image-generator)",
+                "由 Nano Banana 驱动的图像生成/修改子代理，返回生成的本地图片路径",
+            ),
+        ] {
+            items.push(PickerItem::simple(
+                format!("builtin:{name}"),
+                role,
+                desc,
+                false,
+            ));
+        }
+
+        let active_count = self
+            .subagents
+            .agents
+            .iter()
+            .filter(|a| !a.phase.finished())
+            .count();
+        let title = if active_count > 0 {
+            format!("Agent 与子代理监控 (/agents) · {active_count} 个运行中")
+        } else {
+            format!(
+                "Agent 与子代理列表 (/agents) · 本轮共 {} 条子代理记录",
+                self.subagents.agents.len()
+            )
+        };
+        self.picker = Some(PickerState::new(PickerKind::Agents, title, items, 0));
+    }
+
+    /// 打开 `/mcp` 弹窗：汇总展示 `~/.gemini/antigravity-cli/mcp` 已挂载的 MCP 服务及工具清单，以及 `agy mcp list` 配置项。
+    pub(super) fn open_mcp_picker(&mut self) {
+        let mut items = Vec::new();
+
+        // 1. 扫描 ~/.gemini/antigravity-cli/mcp/<serverName>/*.json 已挂载的活跃 MCP 工具集
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let mcp_root = std::path::PathBuf::from(home)
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("mcp");
+            if let Ok(entries) = std::fs::read_dir(&mcp_root) {
+                let mut dirs: Vec<_> = entries
+                    .filter_map(Result::ok)
+                    .filter(|e| e.path().is_dir())
+                    .collect();
+                dirs.sort_by_key(|e| e.file_name());
+                for dir in dirs {
+                    let server_name = dir.file_name().to_string_lossy().into_owned();
+                    let mut tools = Vec::new();
+                    if let Ok(files) = std::fs::read_dir(dir.path()) {
+                        for f in files.filter_map(Result::ok) {
+                            let p = f.path();
+                            if p.extension().and_then(|s| s.to_str()) == Some("json")
+                                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                            {
+                                tools.push(stem.to_string());
+                            }
+                        }
+                    }
+                    tools.sort();
+                    let tool_summary = if tools.is_empty() {
+                        "已挂载（无工具 Schema）".to_string()
+                    } else {
+                        format!("{} 个工具：{}", tools.len(), tools.join(", "))
+                    };
+                    items.push(PickerItem::simple(
+                        format!("mcp:{server_name}"),
+                        format!("{server_name}  [已挂载]"),
+                        tool_summary,
+                        true,
+                    ));
+                }
+            }
+        }
+
+        // 2. 补充读取 `agy mcp list` 输出的独立配置项
+        if let Ok(out) = std::process::Command::new("agy")
+            .args(["mcp", "list"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("No MCP servers configured.")
+                {
+                    continue;
+                }
+                items.push(PickerItem::simple(
+                    format!("mcp:{trimmed}"),
+                    trimmed.to_string(),
+                    "agy mcp 配置项（可用 /mcp enable|disable <名称> 切换）".to_string(),
+                    false,
+                ));
+            }
+        }
+
+        if items.is_empty() {
+            items.push(PickerItem::simple(
+                "refresh",
+                "当前未检测到已配置的 MCP 服务器",
+                "可通过插件或 `agy mcp add` 添加 MCP 服务器（Enter 刷新）",
+                false,
+            ));
+        }
+
+        let count = items.iter().filter(|i| i.id.starts_with("mcp:")).count();
+        self.picker = Some(PickerState::new(
+            PickerKind::Mcp,
+            format!("MCP 服务器 (/mcp) · 共 {count} 个服务（Enter 复制服务名）"),
+            items,
+            0,
+        ));
+    }
 }

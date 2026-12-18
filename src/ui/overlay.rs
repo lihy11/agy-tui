@@ -62,6 +62,10 @@ pub enum PickerKind {
     Theme,
     Status,
     Usage,
+    Diff,
+    Skills,
+    Agents,
+    Mcp,
     Help,
 }
 

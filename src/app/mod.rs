@@ -152,8 +152,13 @@ const LOCAL_COMMANDS: &[(&str, &str)] = &[
     ("mode", "切换执行模式 (default/accept-edits/plan)"),
     ("queue", "切换排队等待 / 即时插话模式或管理待发队列"),
     ("resume", "浏览并恢复历史会话"),
+    ("rename", "重命名当前会话标题 (/rename <新名称>)"),
     ("new", "开启新会话"),
     ("clear", "清空并开启新会话"),
+    ("diff", "汇总查看当前会话与工作区文件变更 (/diff)"),
+    ("skills", "浏览并调用已加载的 Skills 或热重载 (/skills [reload])"),
+    ("agents", "查看子代理、并行 Worker 与可用 Agent (/agents)"),
+    ("mcp", "查看与管理已挂载的 MCP 服务器 (/mcp [list|enable|disable])"),
     ("image", "粘贴剪贴板图片或附加本地图片路径 (/image [路径])"),
     ("theme", "切换配色主题（支持 /theme reload | export [名] | dir）"),
     ("tools", "切换工具描述风格 (zh 中文 / en 语义英文如 Ran·Read·Edited)"),
@@ -219,8 +224,14 @@ pub struct App {
     pub todos_compact: bool,
     /// 持久化的模型思考等级偏好（重启/新建/恢复会话及切换模型后自动同步至后端）
     pub preferred_thought_level: Option<String>,
+    /// 磁盘持久化的思考等级偏好（CLI `--effort` 仅覆盖当前实例，不污染磁盘偏好）
+    pub persisted_thought_level: Option<String>,
     /// 已自动尝试同步思考等级的 `(session_id, model_value)` 键，防止同一会话+模型循环下发
     pub last_auto_applied_thought: Option<(String, String)>,
+    /// CLI `--model` 指定的默认模型 ID（每个会话首次就绪时自动切换一次）
+    pub preferred_model: Option<String>,
+    /// 已自动尝试同步默认模型的 `session_id`，防止覆盖用户在会话内手动 `/model` 的选择
+    pub last_auto_applied_model: Option<String>,
     pub busy: bool,
     pub queued_mode: QueuedMode,
     pub queued_messages: VecDeque<QueuedMessage>,
@@ -308,7 +319,10 @@ impl App {
             thought_compact: false,
             todos_compact: true,
             preferred_thought_level: None,
+            persisted_thought_level: None,
             last_auto_applied_thought: None,
+            preferred_model: None,
+            last_auto_applied_model: None,
             busy: false,
             queued_mode: QueuedMode::default(),
             queued_messages: VecDeque::new(),
@@ -676,7 +690,7 @@ impl App {
             tool_labels: self.tool_labels,
             thought_compact: self.thought_compact,
             todos_compact: self.todos_compact,
-            thought_level: self.preferred_thought_level.clone(),
+            thought_level: self.persisted_thought_level.clone(),
             wechat_enabled: self.wechat.persisted_enabled,
         };
         prefs.save();

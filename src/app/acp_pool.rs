@@ -60,6 +60,8 @@ pub struct PendingCallbackBatch {
 pub struct WorkerManager {
     /// 宿主 `agy-tui` 默认 ACP 命令（`worker spawn` 未指定 `--acp` 时沿用）
     pub default_acp_cmd: String,
+    /// 宿主 `agy-tui` 默认 ACP 认证方式（沿用默认 ACP 命令时透传给 Worker）
+    pub default_auth_method: Option<String>,
     /// 本实例控制服务监听地址（注入给子 Worker 以支持受控递归派生）
     pub ctl_addr: Option<String>,
     /// 本实例控制服务鉴权令牌
@@ -90,6 +92,7 @@ impl Default for WorkerManager {
     fn default() -> Self {
         Self {
             default_acp_cmd: "agy acp".into(),
+            default_auth_method: None,
             ctl_addr: None,
             ctl_token: None,
             event_tx: None,
@@ -119,11 +122,13 @@ impl WorkerManager {
     pub fn configure(
         &mut self,
         default_acp_cmd: String,
+        default_auth_method: Option<String>,
         ctl_addr: String,
         ctl_token: String,
         event_tx: mpsc::UnboundedSender<(u64, AcpEvent)>,
     ) {
         self.default_acp_cmd = default_acp_cmd;
+        self.default_auth_method = default_auth_method;
         self.ctl_addr = Some(ctl_addr);
         self.ctl_token = Some(ctl_token);
         self.event_tx = Some(event_tx);
@@ -183,7 +188,13 @@ impl WorkerManager {
 
         let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<AcpEvent>();
         let env = self.build_worker_env(&slot_key, depth);
-        let client = AcpClient::spawn_with_env(program, args, cwd, env, raw_tx)?;
+        let default_prog = self.default_acp_cmd.split_whitespace().next();
+        let auth_method = if default_prog == Some(program.as_str()) {
+            self.default_auth_method.clone()
+        } else {
+            None
+        };
+        let client = AcpClient::spawn_with_options(program, args, cwd, env, auth_method, raw_tx)?;
 
         if let Some(agg_tx) = self.event_tx.clone() {
             tokio::spawn(async move {
