@@ -25,7 +25,18 @@ impl App {
             return;
         }
 
-        // 0. 微信扫码登录浮层优先捕获按键（Esc 关闭 / R 刷新 / 验证码输入）
+        // 0. 微信扫码登录浮层或图片预览模态框优先捕获按键
+        if self.image_preview.is_some() {
+            self.windows_paste.reset();
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ' | 'q' | 'Q')
+            ) || is_ctrl_char(key.code, key.modifiers, 'c')
+            {
+                self.image_preview = None;
+            }
+            return;
+        }
         if self.wechat.login_overlay.is_some() {
             self.windows_paste.reset();
             self.handle_wechat_login_key(key);
@@ -489,11 +500,21 @@ impl App {
         if imgs.is_empty() {
             return;
         }
+        self.prune_pending_images();
         let mut labels = Vec::new();
         let mut total_kb = 0usize;
         for img in imgs {
-            self.image_seq += 1;
-            let label = format!("[图片 {}]", self.image_seq);
+            let mut next_idx = 1usize;
+            while self
+                .pending_images
+                .iter()
+                .any(|p| p.label == format!("[图片 {next_idx}]"))
+                || self.editor.text().contains(&format!("[图片 {next_idx}]"))
+            {
+                next_idx += 1;
+            }
+            self.image_seq = next_idx;
+            let label = format!("[图片 {next_idx}]");
             total_kb += img.byte_len.div_ceil(1024);
             self.editor.insert_image_atom(label.clone());
             labels.push(label.clone());

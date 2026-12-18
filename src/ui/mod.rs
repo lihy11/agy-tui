@@ -222,6 +222,7 @@ pub struct ViewState<'a> {
     pub selection: Option<TextSelection>,
     pub hover: &'a HoverTarget,
     pub picker: Option<&'a PickerState>,
+    pub image_preview: Option<&'a crate::app::ImagePreviewModal>,
     pub permission: Option<(&'a PermissionRequest, usize)>,
     pub elicitation: Option<&'a ElicitationState>,
     pub wechat_login: Option<&'a WechatLoginOverlay>,
@@ -247,6 +248,13 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
             wechat_qr::draw(frame, full, wx);
             hits.image_placements.clear();
             hits.cursor_pos = None;
+        }
+        if let Some(img_modal) = view.image_preview {
+            hits.image_placements.clear();
+            hits.cursor_pos = None;
+            if let Some(p) = overlay::draw_image_preview_modal(frame, full, img_modal) {
+                hits.image_placements.push(p);
+            }
         }
         crate::sanitize::sanitize_buffer(frame.buffer_mut());
         hits.screen_snapshot = ScreenSnapshot::capture(frame.buffer_mut(), full);
@@ -640,6 +648,13 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         wechat_qr::draw(frame, full, wx);
         image_placements.clear();
         input_layout.cursor_pos = None;
+    }
+    if let Some(img_modal) = view.image_preview {
+        image_placements.clear();
+        input_layout.cursor_pos = None;
+        if let Some(p) = overlay::draw_image_preview_modal(frame, full, img_modal) {
+            image_placements.push(p);
+        }
     }
 
     // 帧缓冲兜底清洗控制字符，防止任何来源的裸 \r / ESC / C0 / C1 造成终端光标错位与残影

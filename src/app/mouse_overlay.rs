@@ -21,6 +21,20 @@ impl App {
     /// - `Some(redraw)` 表示事件已被浮层消费（`redraw` 指示是否需要重绘）
     /// - `None` 表示当前无活跃浮层拦截，交由主界面鼠标逻辑继续处理
     pub(super) fn handle_overlay_mouse(&mut self, mouse: MouseEvent) -> Option<bool> {
+        if self.image_preview.is_some() {
+            let changed = self.selection.take().is_some() || self.hover != HoverTarget::None;
+            self.dragging = false;
+            self.dragging_scrollbar = false;
+            self.hover = HoverTarget::None;
+            if matches!(
+                mouse.kind,
+                MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+            ) {
+                self.image_preview = None;
+                return Some(true);
+            }
+            return Some(changed);
+        }
         if self.wechat.login_overlay.is_some() {
             // 微信扫码模态层全量拦截鼠标事件，防止点击/拖拽/滚轮穿透到底层对话与侧栏
             let changed = self.selection.take().is_some() || self.hover != HoverTarget::None;

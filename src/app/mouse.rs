@@ -322,7 +322,7 @@ impl App {
         false
     }
 
-    /// 左键点击输入框缩略图调用系统默认看图器打开原图。
+    /// 左键点击输入框缩略图直接在 TUI 内置弹窗中放大预览（零磁盘写入、不调起系统看图器）。
     fn open_composer_image_at(&mut self, col: u16, row: u16) -> bool {
         let Some(hit) = self
             .last_hits
@@ -333,26 +333,10 @@ impl App {
         else {
             return false;
         };
-        if let Some(path) = hit.source.local_path() {
-            let display = path.to_string_lossy().into_owned();
-            clipboard::open_target(&display);
-            self.toast(format!("已打开图片：{}", hit.label), false);
-            return true;
-        }
-        if let crate::term_image::ImageSource::Base64 { data, .. } = &hit.source
-            && let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
-        {
-            let tmp = std::env::temp_dir().join(format!(
-                "agy-tui-preview-{}.png",
-                hit.source.cache_key()
-            ));
-            if std::fs::write(&tmp, bytes).is_ok() {
-                clipboard::open_target(&tmp.to_string_lossy());
-                self.toast(format!("已打开图片预览：{}", hit.label), false);
-                return true;
-            }
-        }
-        self.toast("图片原文件不可用", true);
+        self.image_preview = Some(super::ImagePreviewModal {
+            title: hit.label,
+            source: hit.source,
+        });
         true
     }
 
@@ -512,6 +496,9 @@ impl App {
                     .iter()
                     .find(|(a, b, _)| rel_col >= *a && rel_col < *b)
                 {
+                    if self.try_open_image_modal_for_link(eid, url) {
+                        return;
+                    }
                     clipboard::open_target(url);
                     self.toast(format!("已打开 {url}"), false);
                     return;
@@ -532,94 +519,142 @@ impl App {
     }
 
 
-    /// 打开指定用户消息中的图片（优先打开本地原路径，仅有内存 Base64 时自动落盘临时文件再交由 xdg-open）。
+    /// 若点击的正文链接对应当前条目的内联图片或本地图片文件，则直接在 TUI 弹窗内预览而不调用外部看图器。
+    fn try_open_image_modal_for_link(&mut self, entry_id: u64, url: &str) -> bool {
+        if let Some(entry) = self.transcript.entries.iter().find(|e| e.id == entry_id) {
+            match &entry.kind {
+                crate::transcript::EntryKind::User { images } => {
+                    if let Some(chip) = images
+                        .iter()
+                        .find(|c| c.path.as_deref() == Some(url))
+                    {
+                        if let Some(data) = chip.base64_data.as_deref()
+                            && !data.trim().is_empty()
+                        {
+                            self.image_preview = Some(super::ImagePreviewModal {
+                                title: chip.label.clone(),
+                                source: crate::term_image::ImageSource::Base64 {
+                                    mime_type: chip
+                                        .mime_type
+                                        .clone()
+                                        .unwrap_or_else(|| "image/png".into()),
+                                    data: std::sync::Arc::from(data),
+                                    path: chip.path.as_deref().map(std::path::PathBuf::from),
+                                },
+                            });
+                            return true;
+                        }
+                        if std::path::Path::new(url).is_file() {
+                            self.image_preview = Some(super::ImagePreviewModal {
+                                title: chip.label.clone(),
+                                source: crate::term_image::ImageSource::LocalPath(
+                                    std::path::PathBuf::from(url),
+                                ),
+                            });
+                            return true;
+                        }
+                    }
+                }
+                crate::transcript::EntryKind::Tool { images, .. } => {
+                    if let Some(img) = images
+                        .iter()
+                        .find(|i| i.path.as_deref() == Some(url))
+                        && let Some(data) = img.base64_data.as_deref()
+                        && !data.trim().is_empty()
+                    {
+                        self.image_preview = Some(super::ImagePreviewModal {
+                            title: url.to_string(),
+                            source: crate::term_image::ImageSource::Base64 {
+                                mime_type: img
+                                    .mime_type
+                                    .clone()
+                                    .unwrap_or_else(|| "image/png".into()),
+                                data: std::sync::Arc::from(data),
+                                path: Some(std::path::PathBuf::from(url)),
+                            },
+                        });
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if crate::term_image::is_supported_image_path(url) && std::path::Path::new(url).is_file() {
+            self.image_preview = Some(super::ImagePreviewModal {
+                title: url.to_string(),
+                source: crate::term_image::ImageSource::LocalPath(std::path::PathBuf::from(url)),
+            });
+            return true;
+        }
+        false
+    }
+
+    /// 在 TUI 内置弹窗中打开指定用户消息中的图片（零磁盘落盘、不唤醒外部看图器）。
     pub(super) fn open_user_image_entry(&mut self, entry_id: u64, image_index: usize) {
         let Some(chip) = self.transcript.user_image_chip(entry_id, image_index).cloned() else {
             return;
         };
-        if let Some(path) = chip.path.as_deref() {
-            clipboard::open_target(path);
-            self.toast(format!("已打开 {path}"), false);
+        if let Some(data) = chip.base64_data.as_deref()
+            && !data.trim().is_empty()
+        {
+            self.image_preview = Some(super::ImagePreviewModal {
+                title: chip.label,
+                source: crate::term_image::ImageSource::Base64 {
+                    mime_type: chip
+                        .mime_type
+                        .unwrap_or_else(|| "image/png".to_string()),
+                    data: std::sync::Arc::from(data),
+                    path: chip.path.map(std::path::PathBuf::from),
+                },
+            });
             return;
         }
-        if let Some(data) = chip.base64_data.as_deref()
-            && let Ok(bytes) =
-                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
+        if let Some(path) = chip.path.as_deref()
+            && std::path::Path::new(path).is_file()
         {
-            let ext = match chip
-                .mime_type
-                .as_deref()
-                .unwrap_or("image/png")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "image/jpeg" | "image/jpg" => "jpg",
-                "image/webp" => "webp",
-                "image/gif" => "gif",
-                _ => "png",
-            };
-            let source = crate::term_image::ImageSource::Base64 {
-                mime_type: chip
-                    .mime_type
-                    .clone()
-                    .unwrap_or_else(|| "image/png".to_string()),
-                data: std::sync::Arc::from(data),
-                path: None,
-            };
-            let tmp = std::env::temp_dir()
-                .join(format!("agy-tui-user-{}.{ext}", source.cache_key()));
-            if std::fs::write(&tmp, bytes).is_ok() {
-                clipboard::open_target(&tmp.to_string_lossy());
-                self.toast(format!("已打开图片：{}", chip.label), false);
-                return;
-            }
+            self.image_preview = Some(super::ImagePreviewModal {
+                title: chip.label,
+                source: crate::term_image::ImageSource::LocalPath(std::path::PathBuf::from(path)),
+            });
+            return;
         }
-        self.toast("图片原文件不可用", true);
+        self.toast("图片数据不可用", true);
     }
 
-    /// 打开指定工具条目中的图片（优先打开本地路径，仅有内存 Base64 时落盘临时文件交由 xdg-open 打开）。
+    /// 在 TUI 内置弹窗中打开指定工具条目中的图片（零磁盘落盘、不唤醒外部看图器）。
     pub(super) fn open_tool_image_entry(&mut self, entry_id: u64, image_index: usize) {
         let Some(img) = self.transcript.tool_image_item(entry_id, image_index).cloned() else {
             return;
         };
-        if let Some(path) = img.path.as_deref() {
-            clipboard::open_target(path);
-            self.toast(format!("已打开 {path}"), false);
+        let title = img
+            .path
+            .clone()
+            .unwrap_or_else(|| format!("工具图片 #{}", image_index + 1));
+        if let Some(data) = img.base64_data.as_deref()
+            && !data.trim().is_empty()
+        {
+            self.image_preview = Some(super::ImagePreviewModal {
+                title,
+                source: crate::term_image::ImageSource::Base64 {
+                    mime_type: img
+                        .mime_type
+                        .unwrap_or_else(|| "image/png".to_string()),
+                    data: std::sync::Arc::from(data),
+                    path: img.path.map(std::path::PathBuf::from),
+                },
+            });
             return;
         }
-        if let Some(data) = img.base64_data.as_deref()
-            && let Ok(bytes) =
-                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.trim())
+        if let Some(path) = img.path.as_deref()
+            && std::path::Path::new(path).is_file()
         {
-            let ext = match img
-                .mime_type
-                .as_deref()
-                .unwrap_or("image/png")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "image/jpeg" | "image/jpg" => "jpg",
-                "image/webp" => "webp",
-                "image/gif" => "gif",
-                _ => "png",
-            };
-            let source = crate::term_image::ImageSource::Base64 {
-                mime_type: img
-                    .mime_type
-                    .clone()
-                    .unwrap_or_else(|| "image/png".to_string()),
-                data: std::sync::Arc::from(data),
-                path: None,
-            };
-            let tmp = std::env::temp_dir()
-                .join(format!("agy-tui-tool-{}.{ext}", source.cache_key()));
-            if std::fs::write(&tmp, bytes).is_ok() {
-                clipboard::open_target(&tmp.to_string_lossy());
-                self.toast("已打开工具图片", false);
-                return;
-            }
+            self.image_preview = Some(super::ImagePreviewModal {
+                title,
+                source: crate::term_image::ImageSource::LocalPath(std::path::PathBuf::from(path)),
+            });
+            return;
         }
-        self.toast("图片原文件不可用", true);
+        self.toast("图片数据不可用", true);
     }
 
     fn jump_to_bottom(&mut self) {

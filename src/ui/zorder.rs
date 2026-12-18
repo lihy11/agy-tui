@@ -42,7 +42,8 @@ impl OverlayMask {
     /// 返回:
     /// - 统一的 `OverlayMask`
     pub(super) fn from_view(view: &ViewState<'_>) -> Self {
-        let has_blocking_modal = view.picker.is_some() || view.wechat_login.is_some();
+        let has_blocking_modal =
+            view.picker.is_some() || view.wechat_login.is_some() || view.image_preview.is_some();
         let has_completion = view.permission.is_none()
             && view.elicitation.is_none()
             && !has_blocking_modal
@@ -78,6 +79,7 @@ pub(super) fn predict_completion_rect(input_frame: Rect, view: &ViewState<'_>) -
         || view.elicitation.is_some()
         || view.picker.is_some()
         || view.wechat_login.is_some()
+        || view.image_preview.is_some()
         || input_frame.y < 3
     {
         return None;

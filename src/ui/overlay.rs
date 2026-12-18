@@ -719,3 +719,93 @@ fn draw_resume_picker(
     frame.render_widget(Paragraph::new(lines), list_area);
     hits
 }
+
+/// 在 TUI 内部绘制居中的大图预览模态框（优先使用 Kitty/iTerm2/Sixel 原生像素协议，无图形协议时使用真彩半块字符）。
+pub fn draw_image_preview_modal(
+    frame: &mut Frame,
+    area: Rect,
+    modal: &crate::app::ImagePreviewModal,
+) -> Option<crate::term_image::ImagePlacement> {
+    if area.width < 16 || area.height < 8 {
+        return None;
+    }
+    let modal_w = ((u32::from(area.width) * 86) / 100) as u16;
+    let modal_h = ((u32::from(area.height) * 84) / 100) as u16;
+    let modal_w = modal_w.clamp(24.min(area.width), area.width.saturating_sub(2).max(16));
+    let modal_h = modal_h.clamp(10.min(area.height), area.height.saturating_sub(2).max(8));
+    let modal_x = area.x + (area.width.saturating_sub(modal_w)) / 2;
+    let modal_y = area.y + (area.height.saturating_sub(modal_h)) / 2;
+    let modal_rect = Rect::new(modal_x, modal_y, modal_w, modal_h);
+
+    let max_cols = usize::from(modal_w.saturating_sub(4)).max(4);
+    let max_rows = usize::from(modal_h.saturating_sub(2)).max(2);
+    let preview = crate::term_image::tool_image_preview(&modal.source, max_cols, max_rows);
+
+    let fmt = modal.source.format_badge();
+    let left_title = if let Some(p) = &preview {
+        format!(" 图片预览 · {} · {} {}×{} ", modal.title, fmt, p.orig_width, p.orig_height)
+    } else {
+        format!(" 图片预览 · {} ", modal.title)
+    };
+    let right_hint = " Esc / Enter / 点击关闭 ";
+
+    let p = theme::palette();
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::accent())
+        .style(Style::new().bg(p.surface).fg(p.text))
+        .title_top(
+            Line::styled(
+                linebreak::clip(&left_title, modal_w.saturating_sub(4)),
+                theme::accent_bold(),
+            )
+            .left_aligned(),
+        );
+    if modal_w >= u16::try_from(left_title.width() + right_hint.width() + 4).unwrap_or(u16::MAX) {
+        block = block.title_top(Line::styled(right_hint, theme::dim()).right_aligned());
+    } else {
+        block = block.title_bottom(Line::styled(right_hint, theme::dim()).right_aligned());
+    }
+
+    frame.render_widget(Clear, modal_rect);
+    let inner = block.inner(modal_rect);
+    frame.render_widget(block, modal_rect);
+
+    let Some(preview) = preview else {
+        if inner.height > 0 && inner.width > 4 {
+            frame.render_widget(
+                Paragraph::new(Line::styled("  (图片解码失败或不可用)", theme::error())),
+                inner,
+            );
+        }
+        return None;
+    };
+
+    let cols = u16::try_from(preview.cols).unwrap_or(1).min(inner.width.max(1));
+    let rows = u16::try_from(preview.rows).unwrap_or(1).min(inner.height.max(1));
+    let img_x = inner.x + (inner.width.saturating_sub(cols)) / 2;
+    let img_y = inner.y + (inner.height.saturating_sub(rows)) / 2;
+    let img_rect = Rect::new(img_x, img_y, cols, rows);
+
+    if crate::term_image::detect_protocol().uses_native_graphics() {
+        Some(crate::term_image::ImagePlacement {
+            slot_key: format!("modal:img:{}", modal.source.cache_key()),
+            rect: img_rect,
+            source: modal.source.clone(),
+            kind: crate::term_image::PlacementKind::InlineGraphic,
+            content_hash: modal.source.cache_key(),
+            crop_top_rows: 0,
+            total_rows: rows,
+        })
+    } else {
+        let lines: Vec<Line<'static>> = preview
+            .halfblock_rows
+            .iter()
+            .take(usize::from(rows))
+            .map(|spans| Line::from(spans.clone()))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), img_rect);
+        None
+    }
+}

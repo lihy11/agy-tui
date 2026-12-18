@@ -69,7 +69,7 @@ pub fn legacy_prefs_paths() -> Vec<PathBuf> {
 /// 返回:
 /// - Unix: `$XDG_CACHE_HOME/agy-tui/clips` 或 `~/.cache/agy-tui/clips`
 /// - Windows: `%LOCALAPPDATA%\agy-tui\clips`（回退系统临时目录）
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[allow(dead_code)]
 pub fn clip_cache_dir() -> Option<PathBuf> {
     cache_dir()
         .map(|d| d.join("clips"))

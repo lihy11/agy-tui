@@ -176,6 +176,13 @@ pub struct PendingImage {
     pub image: LoadedImage,
 }
 
+/// TUI 内置图片大图预览模态框状态（纯内存预览，零磁盘落盘、不调用外部系统看图器）。
+#[derive(Debug, Clone)]
+pub struct ImagePreviewModal {
+    pub title: String,
+    pub source: crate::term_image::ImageSource,
+}
+
 pub struct App {
     pub client: Option<AcpClient>,
     /// 当前前台会话所绑定的 ACP 后端编号（`0` 为宿主默认后端，`>0` 为 Worker 独立后端）
@@ -245,6 +252,7 @@ pub struct App {
     pub dragging: bool,
     pub dragging_scrollbar: bool,
     pub picker: Option<PickerState>,
+    pub image_preview: Option<ImagePreviewModal>,
     pub theme_preview_origin: Option<(String, bool)>,
     pub permission: Option<(PermissionRequest, usize)>,
     pub elicitation: Option<ElicitationState>,
@@ -332,6 +340,7 @@ impl App {
             dragging: false,
             dragging_scrollbar: false,
             picker: None,
+            image_preview: None,
             theme_preview_origin: None,
             permission: None,
             elicitation: None,
@@ -638,6 +647,7 @@ impl App {
             selection: self.selection,
             hover: &self.hover,
             picker: self.picker.as_ref(),
+            image_preview: self.image_preview.as_ref(),
             permission,
             elicitation: self.elicitation.as_ref(),
             wechat_login: self.wechat.login_overlay.as_ref(),

@@ -3,7 +3,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine;
 
@@ -21,8 +20,6 @@ pub enum ClipboardContent {
     Text(String),
     Empty,
 }
-
-static CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn copy_text(text: &str) {
     // 1. OSC 52（跨 SSH / Kitty / Pebrel 通用）
@@ -57,6 +54,7 @@ pub fn copy_text(text: &str) {
 }
 
 /// 剪贴板截图落盘缓存最多保留的近期文件数，防止长期使用无限累积。
+#[allow(dead_code)]
 const MAX_CACHED_CLIPS: usize = 50;
 
 pub fn open_target(target: &str) {
@@ -363,7 +361,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// 将剪贴板读取到的原始图片字节编码为 `LoadedImage`（BMP 自动转 PNG，并落盘缓存方便点击查看）。
+/// 将剪贴板读取到的原始图片字节编码为纯内存 `LoadedImage`（BMP 自动转 PNG，零磁盘写入）。
 ///
 /// 参数:
 /// - `mime`: 原始 MIME 类型（如 `image/png`、`image/jpeg`、`image/bmp`）
@@ -377,21 +375,20 @@ pub(crate) fn from_image_bytes(mime: &str, raw: &[u8]) -> Result<LoadedImage, St
         return Err("剪贴板图片超过 20MB 限制".into());
     }
     let lower = mime.trim().to_ascii_lowercase();
-    let (final_mime, ext, owned): (&str, &str, Option<Vec<u8>>) = match lower.as_str() {
-        "image/png" => ("image/png", "png", None),
-        "image/jpeg" | "image/jpg" => ("image/jpeg", "jpg", None),
-        "image/webp" => ("image/webp", "webp", None),
-        "image/gif" => ("image/gif", "gif", None),
-        "image/bmp" => ("image/png", "png", Some(bmp_to_png(raw)?)),
+    let (final_mime, owned): (&str, Option<Vec<u8>>) = match lower.as_str() {
+        "image/png" => ("image/png", None),
+        "image/jpeg" | "image/jpg" => ("image/jpeg", None),
+        "image/webp" => ("image/webp", None),
+        "image/gif" => ("image/gif", None),
+        "image/bmp" => ("image/png", Some(bmp_to_png(raw)?)),
         _ => return Err(format!("不支持的剪贴板图片类型：{mime}")),
     };
     let bytes = owned.as_deref().unwrap_or(raw);
-    let saved = save_clip_image(bytes, ext);
     let base64_data = base64::engine::general_purpose::STANDARD.encode(bytes);
     Ok(LoadedImage {
         mime_type: final_mime.to_string(),
         base64_data,
-        path: saved,
+        path: None,
         byte_len: bytes.len(),
     })
 }
@@ -401,24 +398,12 @@ fn from_png_bytes(png_bytes: &[u8]) -> Result<LoadedImage, String> {
     from_image_bytes("image/png", png_bytes)
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn save_clip_image(bytes: &[u8], ext: &str) -> Option<PathBuf> {
-    let dir = crate::paths::clip_cache_dir()?;
-    std::fs::create_dir_all(&dir).ok()?;
-    let seq = CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let path = dir.join(format!("clip_{ts}_{seq}.{ext}"));
-    std::fs::write(&path, bytes).ok()?;
-    prune_clip_cache(&dir, MAX_CACHED_CLIPS);
-    Some(path)
-}
-
 /// 清理剪贴板图片缓存目录中超出上限的历史文件，仅保留最近的 `max_keep` 份。
 ///
 /// 参数:
 /// - `dir`: 缓存目录路径
 /// - `max_keep`: 允许保留的最大文件数量
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[allow(dead_code)]
 fn prune_clip_cache(dir: &Path, max_keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -537,71 +522,72 @@ pub fn bmp_to_png(bmp: &[u8]) -> Result<Vec<u8>, String> {
 
 #[cfg(windows)]
 fn read_clipboard_image_powershell() -> Option<LoadedImage> {
-    let dir = crate::paths::clip_cache_dir()?;
-    std::fs::create_dir_all(&dir).ok()?;
-    let seq = CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let out_path = dir.join(format!("clip_{ts}_{seq}.png"));
-    let escaped = out_path.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; \
+    const SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; \
          $img = [System.Windows.Forms.Clipboard]::GetImage(); \
-         if ($img -ne $null) {{ $img.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose(); exit 0 }} else {{ exit 1 }}"
-    );
-    let status = Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", &script])
+         if ($img -ne $null) { \
+             $ms = New-Object System.IO.MemoryStream; \
+             $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); \
+             $img.Dispose(); \
+             [Console]::Out.Write([Convert]::ToBase64String($ms.ToArray())); \
+             $ms.Dispose(); \
+             exit 0 \
+         } else { exit 1 }";
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", SCRIPT])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .status()
+        .output()
         .ok()?;
-    if !status.success() || !out_path.is_file() {
+    if !output.status.success() || output.stdout.is_empty() {
         return None;
     }
-    load_image_file(&out_path).ok()
+    let b64 = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&b64).ok()?;
+    Some(LoadedImage {
+        mime_type: "image/png".to_string(),
+        base64_data: b64,
+        path: None,
+        byte_len: bytes.len(),
+    })
 }
 
 #[cfg(target_os = "macos")]
 fn read_clipboard_macos(prefer_image_only: bool) -> ClipboardContent {
-    let dir = match crate::paths::clip_cache_dir() {
-        Some(d) if std::fs::create_dir_all(&d).is_ok() => d,
-        _ => std::env::temp_dir(),
-    };
-    let seq = CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let out_path = dir.join(format!("clip_{ts}_{seq}.png"));
-
-    // 1. 优先检查 Finder 复制的文件 URL（«class furl»），若为真实图片文件则直接加载原图（避免误读为 Finder 文件图标）；
-    //    若非文件，则提取剪贴板中的 PNG 位图（«class PNGf»，macOS 会自动将系统截图/TIFF/网页复制图片转为 PNGf）。
-    const SCRIPT: &str = r#"
-on run argv
-    set outPath to item 1 of argv
-    try
-        set filePath to POSIX path of (the clipboard as «class furl»)
-        if filePath is not "" then
-            return "FILE:" & filePath
-        end if
-    end try
-    try
-        set pngData to (the clipboard as «class PNGf»)
-        set fRef to open for access (POSIX file outPath) with write permission
-        set eof fRef to 0
-        write pngData to fRef
-        close access fRef
-        return "IMAGE"
-    on error
-        try
-            close access (POSIX file outPath)
-        end try
-    end try
-    return "NONE"
-end run
+    // 1. 纯内存读取 macOS NSPasteboard（零磁盘写入）：
+    //    优先识别 Finder 复制的文件 URL（public.file-url），若为非文件截图则直接将 PNG / TIFF 在内存中编码为 Base64 输出。
+    const JXA_SCRIPT: &str = r#"
+ObjC.import("AppKit");
+const pb = $.NSPasteboard.generalPasteboard;
+const fileUrl = pb.stringForType("public.file-url");
+if (!fileUrl.isNil()) {
+    const url = $.NSURL.URLWithString(fileUrl);
+    if (!url.isNil() && !url.path.isNil()) {
+        "FILE:" + url.path.js;
+    } else {
+        "NONE";
+    }
+} else {
+    let data = pb.dataForType($.NSPasteboardTypePNG);
+    if (data.isNil()) {
+        const tiff = pb.dataForType($.NSPasteboardTypeTIFF);
+        if (!tiff.isNil()) {
+            const rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+            if (!rep.isNil()) {
+                data = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $());
+            }
+        }
+    }
+    if (!data.isNil()) {
+        "B64:" + data.base64EncodedStringWithOptions(0).js;
+    } else {
+        "NONE";
+    }
+}
 "#;
 
     let mut cmd = Command::new("osascript");
-    cmd.arg("-e")
-        .arg(SCRIPT)
-        .arg(&out_path)
+    cmd.args(["-l", "JavaScript", "-e", JXA_SCRIPT])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -622,10 +608,19 @@ end run
             if !prefer_image_only && !file_path.trim().is_empty() {
                 return ClipboardContent::Text(file_path.trim().to_string());
             }
-        } else if reply == "IMAGE" && out_path.is_file() {
-            prune_clip_cache(&dir, MAX_CACHED_CLIPS);
-            if let Ok(img) = load_image_file(&out_path) {
-                return ClipboardContent::Images(vec![img]);
+        } else if let Some(b64) = reply.strip_prefix("B64:") {
+            let clean_b64 = b64.trim();
+            if !clean_b64.is_empty()
+                && let Ok(bytes) =
+                    base64::engine::general_purpose::STANDARD.decode(clean_b64)
+                && bytes.len() <= 20 * 1024 * 1024
+            {
+                return ClipboardContent::Images(vec![LoadedImage {
+                    mime_type: "image/png".to_string(),
+                    base64_data: clean_b64.to_string(),
+                    path: None,
+                    byte_len: bytes.len(),
+                }]);
             }
         }
     }

@@ -501,6 +501,46 @@ mod tests {
         let reopened = read_screen(&term);
         assert!(reopened.contains('▀'), "re-expanded thumbnail should render again:\n{reopened}");
 
+        // 5. 点击 [图片 4] 芯片：直接在 TUI 内置弹窗中打开大图预览（不调用外部系统看图器），按 Esc 关闭
+        let (chip_row, chip_col) = app
+            .last_hits
+            .body_rows
+            .iter()
+            .find_map(|(y, _, _, links)| {
+                links
+                    .iter()
+                    .find(|(_, _, url)| url == "/tmp/demo-screenshot.png")
+                    .map(|(a, _, _)| (*y, app.last_hits.body.x + *a + 1))
+            })
+            .expect("find [图片 4] chip hit");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: chip_col,
+            row: chip_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: chip_col,
+            row: chip_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(
+            app.image_preview.is_some(),
+            "clicking [图片 4] chip must open in-TUI image preview modal"
+        );
+        term.draw(|f| app.render(f)).unwrap();
+        let modal_screen = read_screen(&term);
+        assert!(
+            modal_screen.contains("图片预览 · [图片 4]"),
+            "modal should render title:\n{modal_screen}"
+        );
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            KeyModifiers::NONE,
+        ));
+        assert!(app.image_preview.is_none(), "Esc should close image preview modal");
+
         term_image::probe::test_override::set(None);
     }
 
