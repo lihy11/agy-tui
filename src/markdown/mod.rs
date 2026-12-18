@@ -204,10 +204,16 @@ impl Renderer {
                 self.flush();
                 self.gap();
                 if !self.emit_rich_media(MediaKind::Math, tex, false) {
-                    let text = if tex.contains('\n') {
-                        format!("$$\n{tex}\n$$")
-                    } else {
+                    let rendered = tex
+                        .lines()
+                        .map(crate::rich_media::unicode_math::render_unicode_math)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let text = if rendered.is_empty() {
                         format!("$${tex}$$")
+                    } else {
+                        rendered
                     };
                     self.emit(vec![Piece::new(text, theme::md_math())], true);
                 }

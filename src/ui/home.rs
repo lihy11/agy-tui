@@ -222,7 +222,8 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
         );
     }
     if let Some(picker) = view.picker {
-        overlay_hits.picker = overlay::draw_picker(frame, full, picker, view.hover);
+        overlay_hits.picker =
+            overlay::draw_picker(frame, full, picker, view.hover, view.terminal_focused);
     }
 
     // 若补全菜单覆盖了输入框缩略图区域，剔除被遮挡的原生放置防止穿透浮层

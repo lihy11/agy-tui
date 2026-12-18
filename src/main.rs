@@ -38,8 +38,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use crossterm::cursor;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyEventKind, poll, read,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, KeyEventKind, poll, read,
 };
 use crossterm::terminal::{
     BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
@@ -247,7 +247,16 @@ async fn main() -> Result<()> {
     // 在开启鼠标/键盘增强协议与后台输入线程前完成一次有界终端图形能力探测（兼容 Herdr 等封装终端的 Kitty Graphics），
     // 并保留探测窗口内用户提前输入的普通事件交给主循环回放。
     let initial_events = term_image::probe::initialize_terminal_graphics();
-    execute!(stdout, EnableBracketedPaste, EnableMouseCapture)?;
+    if term_image::detect_protocol() == term_image::ImageProtocol::Kitty {
+        let _ = stdout.write_all(term_image::encode::KITTY_DELETE_ALL_PLACEMENTS.as_bytes());
+    }
+    execute!(
+        stdout,
+        EnableBracketedPaste,
+        EnableMouseCapture,
+        EnableFocusChange,
+        cursor::SetCursorStyle::BlinkingBar
+    )?;
     keyboard::enable(&mut stdout);
     // 使用 64KB 缓冲包裹 stdout，配合 DEC Mode 2026 同步更新，保证整帧原子提交不撕裂
     let backend = CrosstermBackend::new(BufWriter::with_capacity(64 * 1024, stdout));
@@ -430,8 +439,23 @@ fn draw_frame(
         BeginSynchronizedUpdate,
         cursor::Hide
     )?;
-    // 2. 执行 ratatui 整帧差异渲染（内部在末尾将光标定位到输入框并恢复显示）
-    let draw_res = terminal.draw(|f| app.render(f)).map(|_| ());
+    // 2. 执行 ratatui 整帧差异渲染（内部在末尾将光标定位到输入框并恢复显示）；
+    //    在 iTerm2 / VS Code / Sixel 协议且存在活跃图片时顺带捕获帧缓冲区，供清理旧图时无损重放单元格
+    let capture_buf = matches!(
+        term_image::detect_protocol(),
+        term_image::ImageProtocol::Iterm | term_image::ImageProtocol::Sixel
+    );
+    let mut frame_buf: Option<ratatui::buffer::Buffer> = None;
+    let draw_res = terminal
+        .draw(|f| {
+            app.render(f);
+            if capture_buf
+                && image_presenter.needs_frame_buffer(!app.last_hits.image_placements.is_empty())
+            {
+                frame_buf = Some(f.buffer_mut().clone());
+            }
+        })
+        .map(|_| ());
     // 2.5 物理擦拭正文右侧 1~2 列空白槽，防止字体宽窄偏差导致残影滞留
     let scrub_res = if draw_res.is_ok()
         && let Some(gutter) = app.last_hits.right_gutter_scrub
@@ -448,10 +472,11 @@ fn draw_frame(
     // 3. 在同一同步帧内叠绘原生高清终端图片（Kitty / iTerm2 / Sixel），并在需要时恢复硬件光标
     let img_res = if draw_res.is_ok() && scrub_res.is_ok() {
         image_presenter
-            .present(
+            .present_with_buffer(
                 terminal.backend_mut(),
                 &app.last_hits.image_placements,
                 app.last_hits.cursor_pos,
+                frame_buf.as_ref(),
             )
             .map_err(anyhow::Error::from)
     } else {
@@ -512,6 +537,7 @@ async fn run_loop(
             let _ = restore_terminal();
             let edited = editor::edit_in_external_editor(&initial).map_err(|e| e.to_string());
             resume_terminal(app.mouse_capture)?;
+            app.terminal_focused = true;
             terminal.clear()?;
             // 丢弃退出编辑器时残留在终端缓冲区的按键事件，防止误触发发送
             while poll(NONBLOCK_POLL_TIMEOUT).unwrap_or(false) {
@@ -573,6 +599,13 @@ async fn run_loop(
             && frame_elapsed < Duration::from_millis(16);
         let anim_due = animating && last_anim_draw.elapsed() >= Duration::from_millis(32);
         let bg_tick_due = has_bg && last_bg_draw.elapsed() >= Duration::from_millis(250);
+        if app.graphics_reset_pending {
+            app.graphics_reset_pending = false;
+            let _ = image_presenter.reset_kitty_graphics(terminal.backend_mut());
+            dirty = true;
+            mouse_coalesce_only = false;
+        }
+
         if (dirty && !mouse_throttled) || anim_due || bg_tick_due {
             draw_frame(terminal, app, &mut image_presenter)?;
             dirty = false;
@@ -627,14 +660,30 @@ async fn run_loop(
                     let has_more_keys = has_more_in_batch || !term_input.rx.is_empty();
                     match &batch[i] {
                         Event::Key(key) => {
+                            app.terminal_focused = true;
                             app.handle_key_queued(*key, has_more_keys);
                             dirty = true;
                             mouse_coalesce_only = false;
                         }
                         Event::Paste(text) => {
+                            app.terminal_focused = true;
                             app.handle_paste(text.clone());
                             dirty = true;
                             mouse_coalesce_only = false;
+                        }
+                        Event::FocusLost => {
+                            if app.terminal_focused {
+                                app.terminal_focused = false;
+                                dirty = true;
+                                mouse_coalesce_only = false;
+                            }
+                        }
+                        Event::FocusGained => {
+                            if !app.terminal_focused {
+                                app.terminal_focused = true;
+                                dirty = true;
+                                mouse_coalesce_only = false;
+                            }
                         }
                         Event::Mouse(mouse) => {
                             let is_high_freq = matches!(
@@ -657,7 +706,6 @@ async fn run_loop(
                             dirty = true;
                             mouse_coalesce_only = false;
                         }
-                        _ => {}
                     }
                 }
             }
@@ -716,7 +764,9 @@ fn restore_terminal() -> Result<()> {
     execute!(
         stdout,
         EndSynchronizedUpdate,
+        cursor::SetCursorStyle::DefaultUserShape,
         cursor::Show,
+        DisableFocusChange,
         DisableMouseCapture,
         DisableBracketedPaste,
         LeaveAlternateScreen
@@ -729,7 +779,13 @@ fn restore_terminal() -> Result<()> {
 fn resume_terminal(mouse_capture: bool) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableFocusChange,
+        cursor::SetCursorStyle::BlinkingBar
+    )?;
     if mouse_capture {
         execute!(stdout, EnableMouseCapture)?;
     }

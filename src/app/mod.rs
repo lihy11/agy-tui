@@ -248,6 +248,7 @@ pub struct App {
     pub mouse_capture: bool,
     pub mouse_toggle_pending: Option<bool>,
     pub external_editor_pending: bool,
+    pub graphics_reset_pending: bool,
     pub all_expanded: bool,
     pub tick: usize,
     pub started_at: Instant,
@@ -269,6 +270,7 @@ pub struct App {
     pub elicitation: Option<ElicitationState>,
     pub wechat: WechatRuntime,
     pub last_ctrl_c: Option<Instant>,
+    pub terminal_focused: bool,
     pub should_quit: bool,
     pub md_cache: MdCache,
     pub last_hits: FrameHits,
@@ -339,6 +341,7 @@ impl App {
             mouse_capture: true,
             mouse_toggle_pending: None,
             external_editor_pending: false,
+            graphics_reset_pending: false,
             all_expanded: false,
             tick: 0,
             started_at: Instant::now(),
@@ -360,6 +363,7 @@ impl App {
             elicitation: None,
             wechat: WechatRuntime::default(),
             last_ctrl_c: None,
+            terminal_focused: true,
             should_quit: false,
             md_cache: MdCache::new(),
             last_hits: FrameHits::default(),
@@ -665,6 +669,7 @@ impl App {
             permission,
             elicitation: self.elicitation.as_ref(),
             wechat_login: self.wechat.login_overlay.as_ref(),
+            terminal_focused: self.terminal_focused,
         };
         let hits = crate::ui::draw(frame, &view, &mut self.md_cache);
         if self.auto_follow {

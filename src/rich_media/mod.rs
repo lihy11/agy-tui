@@ -4,6 +4,7 @@
 pub mod math;
 pub mod mermaid;
 pub mod svg;
+pub mod unicode_math;
 
 use std::collections::VecDeque;
 use std::hash::Hash;
@@ -23,6 +24,7 @@ const DISK_CACHE_MAX: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MediaKind {
     Math,
+    #[allow(dead_code)]
     InlineMath,
     TableMath,
     Mermaid,

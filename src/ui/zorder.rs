@@ -54,13 +54,14 @@ impl OverlayMask {
         let native_proto = term_image::detect_protocol().uses_native_graphics();
         Self {
             has_blocking_modal,
-            allow_cursor: !has_blocking_modal,
+            allow_cursor: view.terminal_focused && !has_blocking_modal,
             allow_body_hover: view.selection.is_none()
                 && !has_blocking_modal
                 && !has_drawer
                 && !has_completion,
             allow_selection_highlight: !has_blocking_modal && !has_completion,
-            allow_body_native: !has_blocking_modal && native_proto,
+            // 历史会话回放加载期间（connecting == true）暂缓提交正文原生贴图，避免流式回放中途高频传图/删图竞态
+            allow_body_native: !has_blocking_modal && !view.connecting && native_proto,
             allow_composer_native: !has_blocking_modal,
         }
     }

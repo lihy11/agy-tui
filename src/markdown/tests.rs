@@ -181,16 +181,17 @@ fn inline_math_and_table_math_render_without_breaking_prose_or_table_borders() {
         "| 欧拉恒等式 | 满足 $e^{i\\pi}+1=0$ 且 $\\lvert z \\rvert = 1$ | 图文混排单元格 |\n",
     );
 
-    // 1. Kitty 下：3 处行内公式 + 1 处纯公式表格单元格 + 2 处混排表格行内公式全部产出放置，且文字与框线完整无损
+    // 1. 原生图形终端下：行内 `$...$` 直接渲染为原生 Unicode 数学文本，纯公式表格单元格升级为高清 PNG 且框线对齐
     let rich = render_rich(sample, 84);
-    assert!(
-        rich.images.len() >= 6,
-        "expected >= 6 inline/table math image blocks, got {}",
-        rich.images.len()
+    assert_eq!(
+        rich.images.len(),
+        1,
+        "only the pure-math table cell should produce an image block; inline math stays native Unicode: {:?}",
+        rich.images.iter().map(|b| b.kind_label).collect::<Vec<_>>()
     );
     assert!(
         rich.images.iter().all(|b| !b.clear_halfblocks && b.placement_kind == PlacementKind::InlineGraphic),
-        "inline & table math blocks must never wipe surrounding text or borders"
+        "table math blocks must never wipe surrounding text or borders"
     );
 
     let table_lines: Vec<String> = rich
@@ -208,7 +209,7 @@ fn inline_math_and_table_math_render_without_breaking_prose_or_table_borders() {
         "all table rows with math formulas must stay strictly aligned: {table_lines:#?}"
     );
 
-    // 2. App 端到端渲染：验证所有公式放置均独立生成，且同行文字与表格右侧竖线未被清掉
+    // 2. App 端到端渲染：验证行内 Unicode 公式直接可复制展示、纯公式表格单元格产出 PNG 放置，且文字与框线完整无损
     let mut app = App::new(None, "/tmp/agy-tui".into(), None, false, false);
     app.connecting = false;
     app.transcript.push_user("测试行内公式和表格公式".into(), Vec::new());
@@ -227,8 +228,8 @@ fn inline_math_and_table_math_render_without_breaking_prose_or_table_borders() {
         }
         screen.push('\n');
     }
-    assert!(screen.contains("设 "), "prose before inline math missing:\n{screen}");
-    assert!(screen.contains("再看一次"), "prose between inline math missing:\n{screen}");
+    assert!(screen.contains("设 E = mc²"), "inline Unicode math missing:\n{screen}");
+    assert!(screen.contains("再看一次 E = mc²"), "repeated inline Unicode math missing:\n{screen}");
     assert!(screen.contains("纯公式多行单元格"), "right-hand table cell missing:\n{screen}");
     assert!(screen.contains("图文混排单元格"), "mixed table cell text missing:\n{screen}");
 
@@ -238,19 +239,20 @@ fn inline_math_and_table_math_render_without_breaking_prose_or_table_borders() {
         .iter()
         .filter(|p| p.kind == PlacementKind::InlineGraphic)
         .collect();
-    assert_eq!(inline_placements.len(), 6, "expected 6 distinct Kitty inline/table placements");
+    assert_eq!(inline_placements.len(), 1, "expected 1 pure-math table placement");
 
-    // 3. Halfblock 降级环境：保留可读 `$...$` 公式源码而非模糊 2 像素半块
+    // 3. Halfblock 降级环境：所有公式均渲染为原生可读 Unicode 数学文本，零图片残影
     term_image::probe::test_override::set(Some(ImageProtocol::Halfblock));
     let fallback = render_rich(sample, 84);
-    assert!(fallback.images.is_empty(), "halfblock mode should keep readable math source");
+    assert!(fallback.images.is_empty(), "halfblock mode should keep readable Unicode math");
     let fb_text: String = fallback
         .lines
         .iter()
         .map(|l| l.to_spans().iter().map(|s| s.content.as_ref()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(fb_text.contains("$E = mc^2$"));
+    assert!(fb_text.contains("E = mc²"), "expected Unicode inline math in halfblock:\n{fb_text}");
+    assert!(fb_text.contains("√π/2"), "expected Unicode table math in halfblock:\n{fb_text}");
 
     term_image::probe::test_override::set(None);
 }

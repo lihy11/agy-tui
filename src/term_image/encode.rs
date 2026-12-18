@@ -2,7 +2,9 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use base64::Engine;
@@ -423,15 +425,28 @@ fn kitty_transmission_payload(image_id: u32, png_bytes: &[u8]) -> String {
     while let Some(chunk) = chunks.next() {
         let more = usize::from(chunks.peek().is_some());
         out.push_str(&format!(
-            "\x1b_Gm={more};{}\x1b\\",
+            "\x1b_Gq=2,m={more};{}\x1b\\",
             String::from_utf8_lossy(chunk)
         ));
     }
     out
 }
 
+/// 每进程独立随机盐：同一进程内滚动/裁剪复用相同 `image_id` 零重传，跨进程重启绝不与残留显存 ID 撞车。
+fn kitty_process_salt() -> u64 {
+    static SALT: OnceLock<u64> = OnceLock::new();
+    *SALT.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let pid = u64::from(std::process::id());
+        nanos.rotate_left(17) ^ pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    })
+}
+
 fn kitty_image_id(bytes: &[u8]) -> u32 {
     let mut h = DefaultHasher::new();
+    kitty_process_salt().hash(&mut h);
     bytes.hash(&mut h);
     let id = h.finish() as u32;
     if id == 0 { 1 } else { id }
@@ -550,6 +565,15 @@ mod tests {
             g_crop.payload
         );
         assert_eq!(kitty_delete_image_data(42), "\x1b_Ga=d,d=I,q=2,i=42\x1b\\");
+    }
+
+    #[test]
+    fn kitty_chunked_transmission_keeps_quiet_flag_on_continuation_chunks() {
+        let big = vec![0xABu8; KITTY_CHUNK_SIZE * 2];
+        let payload = kitty_transmission_payload(7, &big);
+        assert!(payload.starts_with("\x1b_Ga=t,t=d,f=100,q=2,i=7,m=1;"));
+        assert!(payload.contains("\x1b_Gq=2,m=1;"));
+        assert!(payload.contains("\x1b_Gq=2,m=0;"));
     }
 
     #[test]

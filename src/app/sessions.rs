@@ -191,6 +191,7 @@ impl App {
         self.selection = None;
         self.dragging = false;
         self.dragging_scrollbar = false;
+        self.graphics_reset_pending = true;
     }
 
     /// 【并行会话】【无缝切换或按需恢复】已激活会话直接零延迟切换，冷会话保留当前后台会话并按需加载。

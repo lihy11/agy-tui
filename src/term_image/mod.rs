@@ -438,6 +438,86 @@ mod tests {
     }
 
     #[test]
+    fn iterm_presenter_replays_scrolled_text_without_black_boxes_and_reemits_dirty_cells() {
+        use ratatui::buffer::Buffer;
+        use ratatui::style::{Color, Style};
+
+        probe::test_override::set(Some(ImageProtocol::Iterm));
+        let mut presenter = TerminalImagePresenter::new();
+        let src = ImageSource::Base64 {
+            mime_type: "image/png".into(),
+            data: Arc::from(generate_demo_png_base64()),
+            path: None,
+        };
+        let p_old = ImagePlacement {
+            slot_key: "md:1:math:0".into(),
+            rect: Rect::new(2, 4, 14, 2),
+            content_hash: src.cache_key(),
+            source: src.clone(),
+            kind: PlacementKind::ToolInline,
+            crop_top_rows: 0,
+            total_rows: 2,
+        };
+
+        let area = Rect::new(0, 0, 40, 12);
+        let bg_style = Style::new().fg(Color::Rgb(220, 224, 240)).bg(Color::Rgb(31, 31, 41));
+        let mut buf1 = Buffer::empty(area);
+        buf1.set_style(area, bg_style);
+
+        // 1. 首帧在 y=4..6 放置 OSC 1337 图片
+        let mut out1 = Vec::new();
+        presenter
+            .present_with_buffer(&mut out1, std::slice::from_ref(&p_old), Some((2, 11)), Some(&buf1))
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out1).contains("\x1b]1337;File=inline=1;"),
+            "first frame must emit OSC 1337 payload"
+        );
+
+        // 2. 滚轮向下位移 3 行：旧区域 y=4 滚入了正文「思考 Token 数」，必须原样重放文字与主题背景色而非黑空格
+        let mut buf2 = Buffer::empty(area);
+        buf2.set_style(area, bg_style);
+        buf2.set_string(2, 4, "思考 Token 数", bg_style);
+        let mut p_moved = p_old.clone();
+        p_moved.rect = Rect::new(2, 7, 14, 2);
+
+        let mut out2 = Vec::new();
+        presenter
+            .present_with_buffer(&mut out2, std::slice::from_ref(&p_moved), Some((2, 11)), Some(&buf2))
+            .unwrap();
+        let s2 = String::from_utf8_lossy(&out2);
+        assert!(
+            s2.contains("思考 Token 数"),
+            "stale Iterm rect must replay underlying text instead of blanking it: {s2:?}"
+        );
+        assert!(
+            s2.contains("48;2;31;31;41"),
+            "stale Iterm rect must preserve theme RGB background instead of default black: {s2:?}"
+        );
+
+        // 3. 图片位置未变且单元格无变化：跳过重发
+        let mut out3 = Vec::new();
+        presenter
+            .present_with_buffer(&mut out3, std::slice::from_ref(&p_moved), Some((2, 11)), Some(&buf2))
+            .unwrap();
+        assert!(out3.is_empty(), "untouched Iterm image should skip redundant re-emission");
+
+        // 4. 图片位置未变但 ratatui 重绘了其所在单元格：必须检测脏格并自动重发 OSC 1337 防止图片蒸发
+        let mut buf4 = buf2.clone();
+        buf4[(3, 7)].set_bg(Color::Rgb(40, 42, 56));
+        let mut out4 = Vec::new();
+        presenter
+            .present_with_buffer(&mut out4, std::slice::from_ref(&p_moved), Some((2, 11)), Some(&buf4))
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out4).contains("\x1b]1337;File=inline=1;"),
+            "dirty cell inside active Iterm rect must trigger re-emission"
+        );
+
+        probe::test_override::set(None);
+    }
+
+    #[test]
     fn composer_image_strip_renders_thumbnails_placements_and_removes_on_right_click() {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         use ratatui::Terminal;

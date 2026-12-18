@@ -74,6 +74,7 @@ impl Piece {
     }
 
     /// 构造占据固定 `graphic.cols` 列透明空格的行内原子图形片段。
+    #[allow(dead_code)]
     pub fn with_graphic(
         graphic: InlineGraphic,
         link: Option<String>,

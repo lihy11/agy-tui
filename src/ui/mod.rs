@@ -226,6 +226,7 @@ pub struct ViewState<'a> {
     pub permission: Option<(&'a PermissionRequest, usize)>,
     pub elicitation: Option<&'a ElicitationState>,
     pub wechat_login: Option<&'a WechatLoginOverlay>,
+    pub terminal_focused: bool,
 }
 
 pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> FrameHits {
@@ -245,7 +246,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
     if is_home {
         let mut hits = home::draw(frame, full, view);
         if let Some(wx) = view.wechat_login {
-            wechat_qr::draw(frame, full, wx);
+            wechat_qr::draw(frame, full, wx, view.terminal_focused);
             hits.image_placements.clear();
             hits.cursor_pos = None;
         }
@@ -279,15 +280,12 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
     let main_area = Rect::new(full.x, full.y, full.width.saturating_sub(side_w), full.height);
     let side_area = Rect::new(full.right().saturating_sub(side_w), full.y, side_w, full.height);
 
-    // 主栏左右优雅留白，超宽屏限制舒适阅读行宽上限（<= 116 列）
-    let content_w = if main_area.width >= 86 {
-        (((u32::from(main_area.width) * 92) / 100) as u16).min(116)
-    } else {
-        main_area
-            .width
-            .saturating_sub(2)
-            .max(16.min(main_area.width))
-    };
+    // 主栏自适应占满横向可用空间，仅保留左右 1~2 列轻量呼吸边距，不再写死 116 列上限
+    let side_margin: u16 = if main_area.width >= 60 { 4 } else { 2 };
+    let content_w = main_area
+        .width
+        .saturating_sub(side_margin)
+        .max(16.min(main_area.width));
     let content_x = main_area.x + (main_area.width.saturating_sub(content_w)) / 2;
 
     // 底部区域：footer (1) + input/drawer + pulse (1) + gap
@@ -642,10 +640,11 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         );
     }
     if let Some(picker) = view.picker {
-        overlay_hits.picker = overlay::draw_picker(frame, full, picker, view.hover);
+        overlay_hits.picker =
+            overlay::draw_picker(frame, full, picker, view.hover, view.terminal_focused);
     }
     if let Some(wx) = view.wechat_login {
-        wechat_qr::draw(frame, full, wx);
+        wechat_qr::draw(frame, full, wx, view.terminal_focused);
         image_placements.clear();
         input_layout.cursor_pos = None;
     }

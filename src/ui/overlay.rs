@@ -189,9 +189,10 @@ pub fn draw_picker(
     area: Rect,
     picker: &PickerState,
     hover: &HoverTarget,
+    show_cursor: bool,
 ) -> PickerHits {
     if picker.kind == PickerKind::Resume {
-        return draw_resume_picker(frame, area, picker, hover);
+        return draw_resume_picker(frame, area, picker, hover, show_cursor);
     }
 
     let max_w = area.width.max(1);
@@ -292,14 +293,16 @@ pub fn draw_picker(
             Paragraph::new(search_line),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
-        // 带搜索输入栏的模态选择器主动绘制硬件光标，提供明确输入焦点反馈
-        let q_w = u16::try_from(picker.query.width()).unwrap_or(0);
-        let cx = inner
-            .x
-            .saturating_add(3)
-            .saturating_add(q_w)
-            .min(inner.right().saturating_sub(1));
-        frame.set_cursor_position((cx, inner.y));
+        // 带搜索输入栏的模态选择器仅在终端聚焦时绘制硬件光标，避免失焦出现空心白框
+        if show_cursor {
+            let q_w = u16::try_from(picker.query.width()).unwrap_or(0);
+            let cx = inner
+                .x
+                .saturating_add(3)
+                .saturating_add(q_w)
+                .min(inner.right().saturating_sub(1));
+            frame.set_cursor_position((cx, inner.y));
+        }
         frame.render_widget(
             Paragraph::new(Line::styled(
                 "─".repeat(usize::from(inner.width)),
@@ -435,6 +438,7 @@ fn draw_resume_picker(
     area: Rect,
     picker: &PickerState,
     hover: &HoverTarget,
+    show_cursor: bool,
 ) -> PickerHits {
     let max_w = area.width.max(1);
     let w = area.width.saturating_sub(4).clamp(46.min(max_w), 96.min(max_w));
@@ -567,13 +571,15 @@ fn draw_resume_picker(
         Paragraph::new(search_line),
         Rect::new(inner.x, inner.y + 1, inner.width, 1),
     );
-    let q_w = u16::try_from(picker.query.width()).unwrap_or(0);
-    let cx = inner
-        .x
-        .saturating_add(3)
-        .saturating_add(q_w)
-        .min(inner.right().saturating_sub(1));
-    frame.set_cursor_position((cx, inner.y + 1));
+    if show_cursor {
+        let q_w = u16::try_from(picker.query.width()).unwrap_or(0);
+        let cx = inner
+            .x
+            .saturating_add(3)
+            .saturating_add(q_w)
+            .min(inner.right().saturating_sub(1));
+        frame.set_cursor_position((cx, inner.y + 1));
+    }
 
     // 3. 分隔线
     frame.render_widget(

@@ -8,7 +8,7 @@ use crate::term_image::{self, ImageSource, PlacementKind};
 use crate::theme;
 
 use super::MdLine;
-use super::inline::{Folded, InlineGraphic, InlinePlacementRef, Piece};
+use super::inline::{Folded, InlinePlacementRef, Piece};
 
 /// 块级公式最大终端占位尺寸（保持文档阅读节奏紧凑清晰）。
 const MATH_MAX_COLS: usize = 56;
@@ -175,6 +175,12 @@ pub(super) fn try_push_rich_media(
     out_lines: &mut Vec<MdLine>,
     out_images: &mut Vec<MdImageBlock>,
 ) -> bool {
+    // 0. 块级公式仅在原生高清图形终端（Kitty / iTerm2 / VS Code / Sixel）下光栅化为 PNG；
+    //    Halfblock 终端平滑回退为可读的 Unicode 数学排版，避免出现模糊半块马赛克。
+    if kind == MediaKind::Math && !term_image::detect_protocol().uses_native_graphics() {
+        return false;
+    }
+
     // 1. 走进程内有界缓存光栅化为透明底 PNG
     let Some(rendered) = rich_media::render_cached(kind, source) else {
         return false;
@@ -303,35 +309,27 @@ pub(super) fn try_push_rich_media(
     true
 }
 
-/// 在支持原生图形协议的终端中，将行内公式 `$...$` 构造为 1 行高的透明原子图形 `Piece`。
-/// 非原生图形终端或 RaTeX 解析失败时自动回退为着色源码 `$...$`，保证句子完整可读。
+/// 将行内公式 `$...$` 渲染为原生 Unicode 数学文本 `Piece`（带 `theme::md_math()` 配色并保留原始 TeX 供表格升级）。
+/// 相比逐个贴图，原生 Unicode 字符在 VS Code / SSH / tmux 等所有终端下均零闪烁、基线自然对齐且支持直接划词复制。
 ///
 /// 参数:
 /// - `tex`: 原始 LaTeX 公式源码
-/// - `max_cols`: 当前容器允许的最大列宽
+/// - `_max_cols`: 当前容器允许的最大列宽（保留签名兼容调用方）
 ///
 /// 返回:
-/// - 带原子图形或着色回退文本的 `Piece`
-pub(super) fn build_inline_math_piece(tex: &str, max_cols: u16) -> Piece {
+/// - 带 Unicode 数学渲染文本与原始 `math_tex` 的 `Piece`
+pub(super) fn build_inline_math_piece(tex: &str, _max_cols: u16) -> Piece {
     let trimmed = tex.trim();
-    let fallback = || Piece::math_text(format!("${trimmed}$"), theme::md_math(), trimmed.to_string());
-    if trimmed.is_empty() || !term_image::detect_protocol().uses_native_graphics() {
-        return fallback();
+    if trimmed.is_empty() {
+        return Piece::math_text(String::new(), theme::md_math(), String::new());
     }
-    let Some(rendered) = rich_media::render_cached(MediaKind::InlineMath, trimmed) else {
-        return fallback();
+    let pretty = rich_media::unicode_math::render_unicode_math(trimmed);
+    let display = if pretty.is_empty() {
+        format!("${trimmed}$")
+    } else {
+        pretty
     };
-    let (cell_pw, cell_ph) = term_image::probe::cell_pixel_size();
-    let cap = usize::from(max_cols).min(INLINE_MATH_MAX_COLS).max(1);
-    let cols = inline_one_row_cols(rendered.width_px, rendered.height_px, cell_pw, cell_ph, cap);
-    let graphic = InlineGraphic {
-        kind_label: MediaKind::InlineMath.label(),
-        cols: u16::try_from(cols).unwrap_or(1),
-        rows: 1,
-        content_hash: rendered.source.cache_key(),
-        source: rendered.source.clone(),
-    };
-    Piece::with_graphic(graphic, rendered.open_path.clone(), Some(trimmed.to_string()))
+    Piece::math_text(display, theme::md_math(), trimmed.to_string())
 }
 
 /// 估算表格纯公式单元格在列宽分配阶段期望占用的自然列宽（避免超宽公式挤垮其余列）。
@@ -425,19 +423,4 @@ pub(super) fn collect_inline_graphics(
             placement_kind: PlacementKind::InlineGraphic,
         });
     }
-}
-
-/// 按单行单元格高度等比计算行内公式所需列数（与 SAI `inline_line.rs` 一致）。
-fn inline_one_row_cols(
-    width_px: u32,
-    height_px: u32,
-    cell_pw: usize,
-    cell_ph: usize,
-    max_cols: usize,
-) -> usize {
-    let w = (width_px as usize).max(1);
-    let h = (height_px as usize).max(1);
-    let num = w.saturating_mul(cell_ph.max(1));
-    let den = h.saturating_mul(cell_pw.max(1)).max(1);
-    num.div_ceil(den).clamp(1, max_cols.max(1))
 }

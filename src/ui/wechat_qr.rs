@@ -18,7 +18,7 @@ use crate::wechat::login::WechatLoginPhase;
 /// - `frame`: ratatui 渲染帧
 /// - `full`: 终端完整区域
 /// - `overlay`: 当前微信扫码登录浮层状态
-pub fn draw(frame: &mut Frame, full: Rect, overlay: &WechatLoginOverlay) {
+pub fn draw(frame: &mut Frame, full: Rect, overlay: &WechatLoginOverlay, show_cursor: bool) {
     let p = theme::palette();
     let qr_w = overlay
         .qr_lines
@@ -173,7 +173,7 @@ pub fn draw(frame: &mut Frame, full: Rect, overlay: &WechatLoginOverlay) {
         Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
         inner,
     );
-    if let Some(pos) = verify_cursor {
+    if show_cursor && let Some(pos) = verify_cursor {
         frame.set_cursor_position(pos);
     }
 }
