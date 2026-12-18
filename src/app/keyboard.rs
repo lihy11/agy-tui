@@ -83,7 +83,8 @@ impl App {
         }
         if is_ctrl_char(key.code, key.modifiers, 'v')
             || (matches!(key.code, KeyCode::Char('v' | 'V'))
-                && key.modifiers == KeyModifiers::ALT)
+                && (key.modifiers == KeyModifiers::ALT
+                    || key.modifiers.contains(KeyModifiers::SUPER)))
         {
             self.windows_paste.reset();
             self.paste_from_clipboard(false);

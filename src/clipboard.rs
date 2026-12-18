@@ -15,7 +15,6 @@ pub struct LoadedImage {
     pub byte_len: usize,
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Debug)]
 pub enum ClipboardContent {
     Images(Vec<LoadedImage>),
@@ -23,7 +22,6 @@ pub enum ClipboardContent {
     Empty,
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 static CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn copy_text(text: &str) {
@@ -33,7 +31,25 @@ pub fn copy_text(text: &str) {
     let _ = write!(stdout, "\x1b]52;c;{b64}\x07");
     let _ = stdout.flush();
 
-    // 2. Windows 原生剪贴板（毫秒级 UTF-16 无乱码）
+    // 2. macOS 本地原生剪贴板（pbcopy 兜底，兼容未开启 OSC 52 的 Terminal.app 等终端）
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::var_os("SSH_CONNECTION").is_none()
+            && std::env::var_os("SSH_CLIENT").is_none()
+            && let Ok(mut child) = Command::new("pbcopy")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+
+    // 3. Windows 原生剪贴板（毫秒级 UTF-16 无乱码）
     #[cfg(windows)]
     {
         let _ = clipboard_win::set_clipboard_string(text);
@@ -41,7 +57,6 @@ pub fn copy_text(text: &str) {
 }
 
 /// 剪贴板截图落盘缓存最多保留的近期文件数，防止长期使用无限累积。
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 const MAX_CACHED_CLIPS: usize = 50;
 
 pub fn open_target(target: &str) {
@@ -162,8 +177,7 @@ pub fn read_clipboard(prefer_image_only: bool) -> ClipboardContent {
 
     #[cfg(target_os = "macos")]
     {
-        let _ = prefer_image_only;
-        ClipboardContent::Empty
+        read_clipboard_macos(prefer_image_only)
     }
 }
 
@@ -199,14 +213,60 @@ pub fn try_load_pasted_image_paths(raw: &str) -> Option<Vec<LoadedImage>> {
     for line in candidates {
         let cleaned = strip_quotes(line);
         let decoded = decode_file_uri_to_path(cleaned);
-        let path = Path::new(&decoded);
-        if !is_image_extension(path) || !path.is_file() {
-            return None;
-        }
-        let img = load_image_file(path).ok()?;
+        let resolved = resolve_pasted_image_candidate(&decoded)?;
+        let img = load_image_file(&resolved).ok()?;
         loaded.push(img);
     }
     (!loaded.is_empty()).then_some(loaded)
+}
+
+/// 解析单条粘贴/拖拽的路径候选：兼容 `~/...` 展开与 macOS/Linux 终端拖拽自动添加的反斜杠转义空格（如 `Screen\ Shot.png`）。
+fn resolve_pasted_image_candidate(decoded: &str) -> Option<PathBuf> {
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        PathBuf::from(home).join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if is_image_extension(&expanded) && expanded.is_file() {
+        return Some(expanded);
+    }
+    if !cfg!(windows) && trimmed.contains('\\') {
+        let unescaped = unescape_shell_path(trimmed);
+        let unescaped_path = if let Some(rest) = unescaped.strip_prefix("~/")
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            PathBuf::from(home).join(rest)
+        } else {
+            PathBuf::from(&unescaped)
+        };
+        if is_image_extension(&unescaped_path) && unescaped_path.is_file() {
+            return Some(unescaped_path);
+        }
+    }
+    None
+}
+
+fn unescape_shell_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// 从磁盘加载图片文件（支持 png/jpg/jpeg/webp/gif，bmp 自动转 png）。
@@ -501,6 +561,98 @@ fn read_clipboard_image_powershell() -> Option<LoadedImage> {
     load_image_file(&out_path).ok()
 }
 
+#[cfg(target_os = "macos")]
+fn read_clipboard_macos(prefer_image_only: bool) -> ClipboardContent {
+    let dir = match crate::paths::clip_cache_dir() {
+        Some(d) if std::fs::create_dir_all(&d).is_ok() => d,
+        _ => std::env::temp_dir(),
+    };
+    let seq = CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let out_path = dir.join(format!("clip_{ts}_{seq}.png"));
+
+    // 1. 优先检查 Finder 复制的文件 URL（«class furl»），若为真实图片文件则直接加载原图（避免误读为 Finder 文件图标）；
+    //    若非文件，则提取剪贴板中的 PNG 位图（«class PNGf»，macOS 会自动将系统截图/TIFF/网页复制图片转为 PNGf）。
+    const SCRIPT: &str = r#"
+on run argv
+    set outPath to item 1 of argv
+    try
+        set filePath to POSIX path of (the clipboard as «class furl»)
+        if filePath is not "" then
+            return "FILE:" & filePath
+        end if
+    end try
+    try
+        set pngData to (the clipboard as «class PNGf»)
+        set fRef to open for access (POSIX file outPath) with write permission
+        set eof fRef to 0
+        write pngData to fRef
+        close access fRef
+        return "IMAGE"
+    on error
+        try
+            close access (POSIX file outPath)
+        end try
+    end try
+    return "NONE"
+end run
+"#;
+
+    let mut cmd = Command::new("osascript");
+    cmd.arg("-e")
+        .arg(SCRIPT)
+        .arg(&out_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    detach_from_controlling_tty(&mut cmd);
+
+    if let Ok(output) = cmd.output()
+        && output.status.success()
+    {
+        let reply = String::from_utf8_lossy(&output.stdout);
+        let reply = reply.trim();
+        if let Some(file_path) = reply.strip_prefix("FILE:") {
+            let p = Path::new(file_path.trim());
+            if is_image_extension(p)
+                && let Ok(img) = load_image_file(p)
+            {
+                return ClipboardContent::Images(vec![img]);
+            }
+            if !prefer_image_only && !file_path.trim().is_empty() {
+                return ClipboardContent::Text(file_path.trim().to_string());
+            }
+        } else if reply == "IMAGE" && out_path.is_file() {
+            prune_clip_cache(&dir, MAX_CACHED_CLIPS);
+            if let Ok(img) = load_image_file(&out_path) {
+                return ClipboardContent::Images(vec![img]);
+            }
+        }
+    }
+
+    // 2. 若无图片且允许读取文本，回退到 pbpaste 读取纯文本（若文本内容为图片路径则自动转为图片芯片）
+    if !prefer_image_only {
+        let mut pb = Command::new("pbpaste");
+        pb.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        detach_from_controlling_tty(&mut pb);
+        if let Ok(output) = pb.output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            if let Some(imgs) = try_load_pasted_image_paths(&text) {
+                return ClipboardContent::Images(imgs);
+            }
+            if !text.is_empty() {
+                return ClipboardContent::Text(text);
+            }
+        }
+    }
+
+    ClipboardContent::Empty
+}
+
 fn strip_quotes(s: &str) -> &str {
     let s = s.trim();
     if s.len() >= 2
@@ -603,5 +755,29 @@ mod tests {
             2
         );
         assert!(remaining.contains(&"notes.txt".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loads_dragged_image_path_with_shell_escaped_spaces() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy_tui_escaped_img_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file_path = dir.join("Screen Shot 2026-12-18 at 11.40.00.png");
+        let png_bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            crate::term_image::generate_demo_png_base64(),
+        )
+        .expect("decode demo png");
+        std::fs::write(&file_path, png_bytes).expect("write png");
+
+        let escaped = file_path.to_string_lossy().replace(' ', "\\ ");
+        let loaded = super::try_load_pasted_image_paths(&escaped).expect("should load escaped path");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].mime_type, "image/png");
     }
 }
