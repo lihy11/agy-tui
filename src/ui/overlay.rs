@@ -720,7 +720,38 @@ fn draw_resume_picker(
     hits
 }
 
-/// 在 TUI 内部绘制居中的大图预览模态框（优先使用 Kitty/iTerm2/Sixel 原生像素协议，无图形协议时使用真彩半块字符）。
+/// 将模态框外部的终端底层缓冲区压暗（Lightbox 遮罩效果），使弹窗与底层终端界面形成鲜明对比。
+fn dim_backdrop_outside(buf: &mut ratatui::buffer::Buffer, full: Rect, modal_rect: Rect) {
+    for y in full.y..full.bottom() {
+        for x in full.x..full.right() {
+            if x >= modal_rect.x
+                && x < modal_rect.right()
+                && y >= modal_rect.y
+                && y < modal_rect.bottom()
+            {
+                continue;
+            }
+            let cell = &mut buf[(x, y)];
+            let fg = match cell.fg {
+                ratatui::style::Color::Rgb(r, g, b) => {
+                    ratatui::style::Color::Rgb(r / 3, g / 3, b / 3)
+                }
+                _ => ratatui::style::Color::DarkGray,
+            };
+            let bg = match cell.bg {
+                ratatui::style::Color::Rgb(r, g, b) => {
+                    ratatui::style::Color::Rgb(r / 2, g / 2, b / 2)
+                }
+                other => other,
+            };
+            cell.set_fg(fg);
+            cell.set_bg(bg);
+            cell.modifier.insert(Modifier::DIM);
+        }
+    }
+}
+
+/// 在 TUI 内部绘制居中的大图预览模态框（带背景压暗遮罩、加粗高亮外框、独立顶栏与醒目关闭按钮）。
 pub fn draw_image_preview_modal(
     frame: &mut Frame,
     area: Rect,
@@ -731,61 +762,135 @@ pub fn draw_image_preview_modal(
     }
     let modal_w = ((u32::from(area.width) * 86) / 100) as u16;
     let modal_h = ((u32::from(area.height) * 84) / 100) as u16;
-    let modal_w = modal_w.clamp(24.min(area.width), area.width.saturating_sub(2).max(16));
+    let modal_w = modal_w.clamp(28.min(area.width), area.width.saturating_sub(2).max(16));
     let modal_h = modal_h.clamp(10.min(area.height), area.height.saturating_sub(2).max(8));
     let modal_x = area.x + (area.width.saturating_sub(modal_w)) / 2;
     let modal_y = area.y + (area.height.saturating_sub(modal_h)) / 2;
     let modal_rect = Rect::new(modal_x, modal_y, modal_w, modal_h);
 
+    // 1. 压暗弹窗四周的底层界面，突出中心灯箱弹窗
+    dim_backdrop_outside(frame.buffer_mut(), area, modal_rect);
+
     let max_cols = usize::from(modal_w.saturating_sub(4)).max(4);
-    let max_rows = usize::from(modal_h.saturating_sub(2)).max(2);
+    let max_rows = usize::from(modal_h.saturating_sub(4)).max(2);
     let preview = crate::term_image::tool_image_preview(&modal.source, max_cols, max_rows);
 
-    let fmt = modal.source.format_badge();
-    let left_title = if let Some(p) = &preview {
-        format!(" 图片预览 · {} · {} {}×{} ", modal.title, fmt, p.orig_width, p.orig_height)
-    } else {
-        format!(" 图片预览 · {} ", modal.title)
-    };
-    let right_hint = " Esc / Enter / 点击关闭 ";
-
     let p = theme::palette();
-    let mut block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::accent())
-        .style(Style::new().bg(p.surface).fg(p.text))
-        .title_top(
-            Line::styled(
-                linebreak::clip(&left_title, modal_w.saturating_sub(4)),
-                theme::accent_bold(),
-            )
-            .left_aligned(),
-        );
-    if modal_w >= u16::try_from(left_title.width() + right_hint.width() + 4).unwrap_or(u16::MAX) {
-        block = block.title_top(Line::styled(right_hint, theme::dim()).right_aligned());
+    let modal_bg = if p.panel_bg == ratatui::style::Color::Reset {
+        ratatui::style::Color::Rgb(24, 26, 36)
     } else {
-        block = block.title_bottom(Line::styled(right_hint, theme::dim()).right_aligned());
-    }
+        p.panel_bg
+    };
+    let header_bg = if p.row_focus_bg == ratatui::style::Color::Reset {
+        ratatui::style::Color::Rgb(38, 42, 58)
+    } else {
+        p.row_focus_bg
+    };
+    let border_style = Style::new()
+        .fg(p.picked)
+        .bg(modal_bg)
+        .add_modifier(Modifier::BOLD);
+
+    let bottom_hint = " Esc / Enter / 点击任意处关闭 ";
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Thick)
+        .border_style(border_style)
+        .style(Style::new().bg(modal_bg).fg(p.text))
+        .title_bottom(
+            Line::styled(
+                bottom_hint,
+                Style::new()
+                    .fg(p.picked)
+                    .bg(modal_bg)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .right_aligned(),
+        );
 
     frame.render_widget(Clear, modal_rect);
     let inner = block.inner(modal_rect);
     frame.render_widget(block, modal_rect);
 
+    if inner.height < 3 || inner.width < 8 {
+        return None;
+    }
+
+    // 2. 顶部独立标题栏（左：图片信息，右：高对比度红底白字「 ✕ 关闭 (Esc) 」胶囊按钮）+ 分隔横线
+    let fmt = modal.source.format_badge();
+    let left_title = if let Some(pr) = &preview {
+        format!(
+            " 🖼 图片预览 · {} · {} {}×{}",
+            modal.title, fmt, pr.orig_width, pr.orig_height
+        )
+    } else {
+        format!(" 🖼 图片预览 · {}", modal.title)
+    };
+    let close_btn = " ✕ 关闭 (Esc) ";
+    let close_w = close_btn.width();
+    let total_w = usize::from(inner.width);
+    let left_budget = total_w.saturating_sub(close_w + 1).max(4);
+    let left_clipped = linebreak::clip(&left_title, left_budget as u16);
+    let left_w = left_clipped.width();
+    let gap_w = total_w.saturating_sub(left_w + close_w);
+
+    let header_line = Line::from(vec![
+        Span::styled(
+            left_clipped,
+            Style::new()
+                .fg(p.text)
+                .bg(header_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" ".repeat(gap_w), Style::new().bg(header_bg)),
+        Span::styled(
+            close_btn,
+            Style::new()
+                .fg(ratatui::style::Color::Rgb(255, 255, 255))
+                .bg(p.error)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(header_line),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+
+    let sep_line = Line::styled("━".repeat(total_w), border_style);
+    frame.render_widget(
+        Paragraph::new(sep_line),
+        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+    );
+    // 将分隔线左右两端与外框连接为 ┣ / ┫
+    let buf = frame.buffer_mut();
+    buf[(modal_rect.x, inner.y + 1)]
+        .set_symbol("┣")
+        .set_style(border_style);
+    buf[(modal_rect.right().saturating_sub(1), inner.y + 1)]
+        .set_symbol("┫")
+        .set_style(border_style);
+
+    let body_area = Rect::new(
+        inner.x,
+        inner.y + 2,
+        inner.width,
+        inner.height.saturating_sub(2),
+    );
+
     let Some(preview) = preview else {
-        if inner.height > 0 && inner.width > 4 {
+        if body_area.height > 0 && body_area.width > 4 {
             frame.render_widget(
                 Paragraph::new(Line::styled("  (图片解码失败或不可用)", theme::error())),
-                inner,
+                body_area,
             );
         }
         return None;
     };
 
-    let cols = u16::try_from(preview.cols).unwrap_or(1).min(inner.width.max(1));
-    let rows = u16::try_from(preview.rows).unwrap_or(1).min(inner.height.max(1));
-    let img_x = inner.x + (inner.width.saturating_sub(cols)) / 2;
-    let img_y = inner.y + (inner.height.saturating_sub(rows)) / 2;
+    let cols = u16::try_from(preview.cols).unwrap_or(1).min(body_area.width.max(1));
+    let rows = u16::try_from(preview.rows).unwrap_or(1).min(body_area.height.max(1));
+    let img_x = body_area.x + (body_area.width.saturating_sub(cols)) / 2;
+    let img_y = body_area.y + (body_area.height.saturating_sub(rows)) / 2;
     let img_rect = Rect::new(img_x, img_y, cols, rows);
 
     if crate::term_image::detect_protocol().uses_native_graphics() {
