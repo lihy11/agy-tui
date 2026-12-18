@@ -381,10 +381,6 @@ fn find_binary_in_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
 }
 
 fn replace_executable(new_bin: &Path, target_exe: &Path) -> Result<()> {
-    let parent = target_exe
-        .parent()
-        .context("无法解析可执行文件所在目录")?;
-
     #[cfg(windows)]
     {
         let backup = target_exe.with_extension("exe.old");
@@ -404,6 +400,9 @@ fn replace_executable(new_bin: &Path, target_exe: &Path) -> Result<()> {
 
     #[cfg(not(windows))]
     {
+        let parent = target_exe
+            .parent()
+            .context("无法解析可执行文件所在目录")?;
         let staged = parent.join(format!(".agy-tui.new.{}", std::process::id()));
         std::fs::copy(new_bin, &staged).with_context(|| {
             format!(
