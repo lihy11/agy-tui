@@ -145,6 +145,7 @@ fn compute_body_fingerprint(
     crate::term_image::probe::cell_pixel_size().hash(&mut h);
     (transcript.default_thought_display as u8).hash(&mut h);
     transcript.default_plan_expanded.hash(&mut h);
+    transcript.history_loaded.hash(&mut h);
     transcript.hash_ui_state(&mut h);
 
     let mut has_active_spinner = busy || subagents.iter().any(|a| !a.phase.finished());
@@ -252,14 +253,13 @@ pub fn build_body(
     let entries = &transcript.entries;
     let mut turn_start = 0usize;
     while turn_start < entries.len() {
-        let done_pos = entries[turn_start..]
-            .iter()
-            .position(|e| matches!(e.kind, EntryKind::Assistant { done_line: Some(_) }))
-            .map(|rel| turn_start + rel);
+        let done_pos = find_completed_turn_end(entries, turn_start, busy);
 
         if let Some(done_idx) = done_pos {
             let pre_done = &entries[turn_start..done_idx];
             let done_entry = &entries[done_idx];
+            let has_done_content = !done_entry.text.trim().is_empty()
+                || matches!(&done_entry.kind, EntryKind::Assistant { done_line: Some(_) });
             if turn_group::should_fold_completed_turn(pre_done) {
                 let process_entries: Vec<&Entry> = pre_done
                     .iter()
@@ -306,7 +306,7 @@ pub fn build_body(
                             cache,
                             &mut rows,
                         );
-                        // 3. 紧接渲染本轮最终回复与 ▣ 结束行
+                        // 3. 紧接渲染本轮最终回复与 ▣ 结束行（若为历史会话纯工具尾轮则无额外空行）
                         if !done_entry.text.trim().is_empty() || rows.is_empty() {
                             build_entry_range(
                                 transcript,
@@ -324,7 +324,9 @@ pub fn build_body(
                             );
                         } else {
                             entry_starts.insert(done_entry.id, rows.len());
-                            if let EntryKind::Assistant { done_line } = &done_entry.kind {
+                            if let EntryKind::Assistant { done_line } = &done_entry.kind
+                                && done_line.is_some()
+                            {
                                 build_assistant(
                                     done_entry,
                                     done_line.as_deref(),
@@ -388,39 +390,49 @@ pub fn build_body(
                         &mut inline_images,
                         true,
                     );
-                    build_entry_range(
-                        transcript,
-                        std::slice::from_ref(done_entry),
-                        subagents,
-                        width,
-                        busy,
-                        tick,
-                        tool_labels,
-                        cache,
-                        &mut rows,
-                        &mut entry_starts,
-                        &mut inline_images,
-                        false,
-                    );
+                    if has_done_content {
+                        build_entry_range(
+                            transcript,
+                            std::slice::from_ref(done_entry),
+                            subagents,
+                            width,
+                            busy,
+                            tick,
+                            tool_labels,
+                            cache,
+                            &mut rows,
+                            &mut entry_starts,
+                            &mut inline_images,
+                            false,
+                        );
+                    } else {
+                        entry_starts.insert(done_entry.id, rows.len());
+                    }
                     turn_start = done_idx + 1;
                     continue;
                 }
             }
 
-            build_entry_range(
-                transcript,
-                &entries[turn_start..=done_idx],
-                subagents,
-                width,
-                busy,
-                tick,
-                tool_labels,
-                cache,
-                &mut rows,
-                &mut entry_starts,
-                &mut inline_images,
-                false,
-            );
+            let slice_end = if has_done_content { done_idx + 1 } else { done_idx };
+            if turn_start < slice_end {
+                build_entry_range(
+                    transcript,
+                    &entries[turn_start..slice_end],
+                    subagents,
+                    width,
+                    busy,
+                    tick,
+                    tool_labels,
+                    cache,
+                    &mut rows,
+                    &mut entry_starts,
+                    &mut inline_images,
+                    false,
+                );
+            }
+            if !has_done_content {
+                entry_starts.insert(done_entry.id, rows.len());
+            }
             turn_start = done_idx + 1;
         } else {
             build_entry_range(
@@ -446,6 +458,30 @@ pub fn build_body(
         entry_starts,
         inline_images,
     }
+}
+
+/// 在 `entries[turn_start..]` 中寻找当前已完成轮次的收尾 `Assistant` 条目下标：
+/// 1. 优先匹配显式带有 `done_line: Some(_)` 的收尾 `Assistant`（实时回合 `finish_turn` 产出）；
+/// 2. 兼容历史恢复会话（`session/load` 回放不发送 `PromptFinished`，故无 `done_line`）：
+///    当某条 `Assistant` 之后紧跟下一轮 `User` 提问，或位于时间线末尾且当前非流式生成态（`!busy`）时，
+///    同样判定为该历史轮次的最终回复，触发整轮 `✓ 过程 ▸` 折叠。
+fn find_completed_turn_end(entries: &[Entry], turn_start: usize, busy: bool) -> Option<usize> {
+    for (rel, entry) in entries[turn_start..].iter().enumerate() {
+        let idx = turn_start + rel;
+        if let EntryKind::Assistant { done_line } = &entry.kind {
+            if done_line.is_some() {
+                return Some(idx);
+            }
+            let next_is_user = entries
+                .get(idx + 1)
+                .is_some_and(|next| matches!(next.kind, EntryKind::User { .. }));
+            let is_idle_tail = idx + 1 == entries.len() && !busy;
+            if next_is_user || is_idle_tail {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 /// 为展开态过程组子行统一添加左侧 `│ ` 柔和导轨，并同步右移所有链接、按钮、图片与复制偏移 2 列。

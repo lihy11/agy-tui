@@ -599,4 +599,104 @@ mod tests {
         assert!(recollapsed.contains("执行 2 ▸"));
         assert!(!recollapsed.contains("读取 · eval.rs"));
     }
+
+    #[test]
+    fn resumed_historical_session_folds_all_past_turns_without_prompt_finished() {
+        use crate::acp::{AcpEvent, SessionUpdate};
+
+        theme::init(ThemePreset::CatppuccinMocha, true);
+        let mut app = App::new(None, "/tmp/agy-tui".into(), None, false, false);
+        app.connecting = true;
+        app.pending_resume = Some("hist-sess-1".into());
+
+        // 模拟 session/load 历史回放（无 PromptFinished 事件，因此无 done_line）：
+        // 第 1 轮：用户提问 -> 思考 -> 读取 + 执行 -> 助手结论
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "hist-sess-1".into(),
+            update: SessionUpdate::UserMessageChunk {
+                text: "第一轮历史提问".into(),
+                images: Vec::new(),
+            },
+        });
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "hist-sess-1".into(),
+            update: SessionUpdate::AgentThoughtChunk("第一轮历史思考".into()),
+        });
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "hist-sess-1".into(),
+            update: SessionUpdate::ToolCall {
+                call_id: "h_r1".into(),
+                name: "read_file".into(),
+                title: "src/lib.rs".into(),
+                kind: "read".into(),
+                status: "completed".into(),
+                raw_input: Some(serde_json::json!({ "Path": "src/lib.rs" })),
+                output: Some("1: pub mod a;".into()),
+                diffs: Vec::new(),
+                images: Vec::new(),
+            },
+        });
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "hist-sess-1".into(),
+            update: SessionUpdate::AgentMessageChunk("第一轮历史回答完毕。".into()),
+        });
+
+        // 第 2 轮：用户提问 -> 思考 -> 编辑 -> 助手结论
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "hist-sess-1".into(),
+            update: SessionUpdate::UserMessageChunk {
+                text: "第二轮历史提问".into(),
+                images: Vec::new(),
+            },
+        });
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "hist-sess-1".into(),
+            update: SessionUpdate::AgentThoughtChunk("第二轮历史思考".into()),
+        });
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "hist-sess-1".into(),
+            update: SessionUpdate::ToolCall {
+                call_id: "h_e1".into(),
+                name: "edit_file".into(),
+                title: "src/lib.rs".into(),
+                kind: "edit".into(),
+                status: "completed".into(),
+                raw_input: Some(serde_json::json!({ "Path": "src/lib.rs" })),
+                output: None,
+                diffs: Vec::new(),
+                images: Vec::new(),
+            },
+        });
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "hist-sess-1".into(),
+            update: SessionUpdate::AgentMessageChunk("第二轮历史回答完毕。".into()),
+        });
+
+        // 触发 SessionReady { is_load: true } 收尾
+        app.handle_acp_event(AcpEvent::SessionReady {
+            session_id: "hist-sess-1".into(),
+            config_options: Vec::new(),
+            modes: Vec::new(),
+            current_mode: None,
+            current_model_name: None,
+            tier: None,
+            is_load: true,
+        });
+
+        let mut term = Terminal::new(TestBackend::new(96, 30)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let screen = read_screen(&term);
+        assert!(
+            screen.contains("✓ 过程 · 思考 1 次 · 读取 1 ▸"),
+            "first historical turn should fold into process bar:\n{screen}"
+        );
+        assert!(
+            screen.contains("✓ 过程 · 思考 1 次 · 编辑 1 ▸"),
+            "second historical turn should fold into process bar:\n{screen}"
+        );
+        assert!(
+            !screen.contains("读取 · lib.rs") && !screen.contains("编辑 · src/lib.rs"),
+            "historical tools must be folded by default on session load:\n{screen}"
+        );
+    }
 }

@@ -99,6 +99,7 @@ pub struct Transcript {
     pub total_cached_read: u64,
     pub turn_started: Option<Instant>,
     pub turn_first_token: Option<Instant>,
+    pub history_loaded: bool,
     turn_stream_chunks: usize,
     fold_reveals: HashMap<(u64, FoldSection), FoldReveal>,
     full_file_reads: HashSet<u64>,
@@ -125,6 +126,7 @@ impl Transcript {
             total_cached_read: 0,
             turn_started: None,
             turn_first_token: None,
+            history_loaded: false,
             turn_stream_chunks: 0,
             fold_reveals: HashMap::new(),
             full_file_reads: HashSet::new(),
@@ -147,6 +149,7 @@ impl Transcript {
         self.total_cached_read = 0;
         self.turn_started = None;
         self.turn_first_token = None;
+        self.history_loaded = false;
         self.turn_stream_chunks = 0;
         self.fold_reveals.clear();
         self.full_file_reads.clear();
@@ -159,6 +162,7 @@ impl Transcript {
     pub fn begin_turn(&mut self) {
         self.turn_started = Some(Instant::now());
         self.turn_first_token = None;
+        self.history_loaded = false;
         self.turn_stream_chunks = 0;
     }
 
@@ -177,6 +181,7 @@ impl Transcript {
     }
 
     pub fn push_user(&mut self, text: String, images: Vec<ImageChip>) {
+        self.history_loaded = false;
         // 新一轮用户提问开始时，若上一轮待办已 100% 完成则自动清空活跃待办状态，历史记录仍留在原回合时间线中
         if !text.trim().is_empty()
             && !self.latest_plan.is_empty()
@@ -208,6 +213,7 @@ impl Transcript {
     /// - `chunk`: 本次到达的用户文本片段
     /// - `new_images`: 本次片段内附带的 ACP 图片块列表
     pub fn append_user_chunk(&mut self, chunk: &str, new_images: Vec<crate::acp::ToolImage>) {
+        self.history_loaded = true;
         if let Some(last) = self.entries.last_mut()
             && let EntryKind::User { images } = &mut last.kind
         {
@@ -217,6 +223,7 @@ impl Transcript {
             format::merge_user_chunk_images(&last.text, images, new_images);
             return;
         }
+        self.finish_open_thoughts();
         let id = self.alloc_id();
         let mut images = Vec::new();
         let text = chunk.to_string();
@@ -375,6 +382,36 @@ impl Transcript {
             text: text.into(),
             kind: EntryKind::Notice { is_error },
         });
+    }
+
+    /// 历史会话（`session/load`）回放收尾：闭合所有遗留思考块与未完成工具状态，
+    /// 若末轮以工具或思考结束（无最终 `Assistant` 文本），补齐静默收尾节点以触发 `✓ 过程 ▸` 折叠。
+    pub fn finalize_loaded_session(&mut self) {
+        self.history_loaded = true;
+        self.finish_open_thoughts();
+        for e in &mut self.entries {
+            if let EntryKind::Tool { status, .. } = &mut e.kind
+                && !matches!(
+                    status.trim().to_ascii_lowercase().as_str(),
+                    "completed" | "failed" | "error" | "cancelled" | "canceled" | "done" | "succeeded"
+                )
+            {
+                *status = "completed".into();
+            }
+        }
+        if let Some(last) = self.entries.last()
+            && matches!(
+                last.kind,
+                EntryKind::Thought { .. } | EntryKind::Tool { .. } | EntryKind::Plan { .. }
+            )
+        {
+            let id = self.alloc_id();
+            self.entries.push(Entry {
+                id,
+                text: String::new(),
+                kind: EntryKind::Assistant { done_line: None },
+            });
+        }
     }
 
     pub fn finish_turn(&mut self, model_label: &str, stop_reason: &str, usage: Option<&TurnUsage>) {
@@ -695,9 +732,21 @@ impl Transcript {
     /// 将包含指定条目 `target_id` 的轮次标记为过程展开态（供侧栏点击子代理或显式展开单条工具时自动展开所在轮次）。
     pub fn expand_turn_containing(&mut self, target_id: u64) {
         let mut turn_start = 0usize;
-        for (idx, e) in self.entries.iter().enumerate() {
-            if matches!(e.kind, EntryKind::Assistant { done_line: Some(_) }) {
-                if self.entries[turn_start..=idx].iter().any(|x| x.id == target_id) {
+        let len = self.entries.len();
+        for idx in 0..len {
+            let is_turn_end = match &self.entries[idx].kind {
+                EntryKind::Assistant { done_line } => {
+                    done_line.is_some()
+                        || idx + 1 == len
+                        || matches!(self.entries[idx + 1].kind, EntryKind::User { .. })
+                }
+                _ => false,
+            };
+            if is_turn_end {
+                if self.entries[turn_start..=idx]
+                    .iter()
+                    .any(|x| x.id == target_id)
+                {
                     for item in &self.entries[turn_start..=idx] {
                         self.expanded_turn_groups.insert(item.id);
                     }
