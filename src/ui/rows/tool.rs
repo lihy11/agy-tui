@@ -577,6 +577,82 @@ pub(super) fn build_tool(
             );
             emitted_bottom_collapse = !has_output;
         }
+    } else if crate::background::is_schedule_tool_name(name)
+        && let Some(input) = raw_input
+    {
+        let mut detail_lines = Vec::new();
+        let mut meta_parts = Vec::new();
+        if let Some(secs) = input
+            .get("DurationSeconds")
+            .or_else(|| input.get("duration_seconds"))
+            .and_then(|n| {
+                n.as_u64()
+                    .or_else(|| n.as_i64().and_then(|i| u64::try_from(i).ok()))
+            })
+        {
+            meta_parts.push(format!("等待时长：{secs}s"));
+        }
+        if let Some(cron) = input
+            .get("CronExpression")
+            .or_else(|| input.get("cron_expression"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta_parts.push(format!("周期规则：{cron}"));
+        }
+        if let Some(cond) = input
+            .get("TimerCondition")
+            .or_else(|| input.get("timer_condition"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            meta_parts.push(format!("提前取消条件：{cond}"));
+        }
+        if input
+            .get("IsDaemon")
+            .or_else(|| input.get("is_daemon"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            meta_parts.push("常驻任务".to_string());
+        }
+        if let Some(max_iter) = input
+            .get("MaxIterations")
+            .or_else(|| input.get("max_iterations"))
+            .and_then(Value::as_u64)
+        {
+            meta_parts.push(format!("最多触发：{max_iter} 次"));
+        }
+        if !meta_parts.is_empty() {
+            detail_lines.push(meta_parts.join(" · "));
+        }
+        if let Some(prompt) = input
+            .get("Prompt")
+            .or_else(|| input.get("prompt"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            detail_lines.push(format!("唤醒指令：{prompt}"));
+        }
+        if !detail_lines.is_empty() {
+            let body = detail_lines.join("\n");
+            let section = FoldSection::ToolCommand;
+            push_detail_lines(
+                entry_id,
+                &body,
+                theme::dim(),
+                inner_w,
+                (section, limit(section, 16)),
+                !has_output,
+                width,
+                tool_labels,
+                out,
+            );
+            emitted_bottom_collapse = !has_output;
+        }
     } else if let Some(input) = raw_input
         && let Some(path) = input["Path"]
             .as_str()

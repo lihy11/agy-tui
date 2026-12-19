@@ -268,6 +268,9 @@ fn status_kind_for_tool(kind: &str, name: &str) -> crate::ui::rows::tool_labels:
     use crate::ui::rows::tool_labels::WorkStatusKind;
 
     let lower = name.to_ascii_lowercase();
+    if crate::background::is_schedule_tool_name(&lower) {
+        return WorkStatusKind::WaitingTimer;
+    }
     if lower.contains("compact") || lower.contains("compress") {
         return WorkStatusKind::Compacting;
     }

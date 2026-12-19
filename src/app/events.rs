@@ -287,8 +287,14 @@ impl App {
                     status.trim().to_ascii_lowercase().as_str(),
                     "completed" | "failed" | "error" | "cancelled" | "canceled" | "done" | "succeeded"
                 );
+                let is_schedule = crate::background::is_schedule_tool_name(&name);
                 if is_active {
-                    self.mark_async_turn_activity();
+                    if !is_schedule {
+                        self.transcript.step_usage_received = false;
+                    }
+                    if !is_schedule || !self.background.is_tracked_background(&call_id) {
+                        self.mark_async_turn_activity();
+                    }
                 }
                 let entry_id = self.transcript.upsert_tool(
                     call_id.clone(),
@@ -359,8 +365,15 @@ impl App {
                     }
                     return;
                 }
+                let is_tracked_bg = self.background.is_tracked_background(&call_id);
+                let is_schedule = name
+                    .as_deref()
+                    .is_some_and(crate::background::is_schedule_tool_name);
                 if !is_terminal {
-                    self.mark_async_turn_activity();
+                    if !is_tracked_bg && !is_schedule {
+                        self.transcript.step_usage_received = false;
+                        self.mark_async_turn_activity();
+                    }
                 }
                 let entry_id = self.transcript.upsert_tool(
                     call_id.clone(),
@@ -427,6 +440,9 @@ impl App {
                 self.transcript.context_used = used;
                 if size > 0 {
                     self.transcript.context_window = size;
+                }
+                if self.busy || self.async_turn_last_event.is_some() {
+                    self.transcript.step_usage_received = true;
                 }
                 if self.async_turn_last_event.is_some() {
                     self.async_turn_saw_usage = true;

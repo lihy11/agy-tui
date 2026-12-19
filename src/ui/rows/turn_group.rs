@@ -49,7 +49,18 @@ pub(super) fn should_fold_completed_turn(pre_done: &[Entry]) -> bool {
         }
         match &entry.kind {
             EntryKind::Thought { .. } => thought_count += 1,
-            EntryKind::Tool { .. } => tool_count += 1,
+            EntryKind::Tool { name, status, .. } => {
+                // 若存在仍在倒计时/运行的定时器工具，保留展开展示以便实时观察，不折叠吞掉
+                if crate::background::is_schedule_tool_name(name)
+                    && !matches!(
+                        status.trim().to_ascii_lowercase().as_str(),
+                        "completed" | "failed" | "error" | "cancelled" | "canceled" | "done" | "succeeded"
+                    )
+                {
+                    return false;
+                }
+                tool_count += 1;
+            }
             EntryKind::Assistant { .. } if !entry.text.trim().is_empty() => {
                 intermediate_assistant_count += 1;
             }

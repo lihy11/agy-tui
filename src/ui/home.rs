@@ -150,6 +150,7 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
                 queued_count: view.queued_count,
                 queued_head_preview: view.queued_head_preview,
                 busy: view.busy,
+                waiting_timer: false,
             },
         );
         (layout, box_area.bottom())

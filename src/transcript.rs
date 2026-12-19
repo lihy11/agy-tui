@@ -99,6 +99,10 @@ pub struct Transcript {
     pub total_cached_read: u64,
     pub turn_started: Option<Instant>,
     pub turn_first_token: Option<Instant>,
+    /// 当前活跃回合最近一次收到正文或思考流式块的时刻（用于区分“正在输出”与“输出完毕等待定时器”）
+    pub last_stream_at: Option<Instant>,
+    /// 本步模型输出结束后是否已收到 `usage_update`（`agy acp` 在等待定时触发前会下发本步用量）
+    pub step_usage_received: bool,
     pub history_loaded: bool,
     turn_stream_chunks: usize,
     fold_reveals: HashMap<(u64, FoldSection), FoldReveal>,
@@ -126,6 +130,8 @@ impl Transcript {
             total_cached_read: 0,
             turn_started: None,
             turn_first_token: None,
+            last_stream_at: None,
+            step_usage_received: false,
             history_loaded: false,
             turn_stream_chunks: 0,
             fold_reveals: HashMap::new(),
@@ -149,6 +155,8 @@ impl Transcript {
         self.total_cached_read = 0;
         self.turn_started = None;
         self.turn_first_token = None;
+        self.last_stream_at = None;
+        self.step_usage_received = false;
         self.history_loaded = false;
         self.turn_stream_chunks = 0;
         self.fold_reveals.clear();
@@ -162,12 +170,16 @@ impl Transcript {
     pub fn begin_turn(&mut self) {
         self.turn_started = Some(Instant::now());
         self.turn_first_token = None;
+        self.last_stream_at = None;
+        self.step_usage_received = false;
         self.history_loaded = false;
         self.turn_stream_chunks = 0;
     }
 
     /// 记录当前活跃回合首个模型输出到达时刻并累计流式输出块数。
     fn note_turn_token(&mut self) {
+        self.last_stream_at = Some(Instant::now());
+        self.step_usage_received = false;
         if self.turn_started.is_some() {
             self.turn_first_token.get_or_insert_with(Instant::now);
             self.turn_stream_chunks = self.turn_stream_chunks.saturating_add(1);
@@ -419,6 +431,8 @@ impl Transcript {
         let finished_at = Instant::now();
         let started = self.turn_started.take();
         let first_token = self.turn_first_token.take();
+        self.last_stream_at = None;
+        self.step_usage_received = false;
         let stream_chunks = std::mem::take(&mut self.turn_stream_chunks);
         let elapsed = started
             .map(|t| finished_at.saturating_duration_since(t))

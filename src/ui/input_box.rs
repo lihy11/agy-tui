@@ -44,6 +44,7 @@ pub(super) struct InputBoxStatus<'a> {
     pub queued_count: usize,
     pub queued_head_preview: Option<&'a str>,
     pub busy: bool,
+    pub waiting_timer: bool,
 }
 
 /// 计算输入框顶部图片缩略图条所需额外内部行数（3 行缩略图 + 1 行分隔空行；空间不足时自动折叠为 0）。
@@ -289,6 +290,9 @@ pub(super) fn draw_input_box(
             match status.queued_mode {
                 QueuedMode::SendImmediately => {
                     "即时插话：Enter 直接并发发送 · /queue queue 切回排队"
+                }
+                QueuedMode::Queue if status.waiting_timer => {
+                    "等待定时触发：Enter 加入待发队列 · Ctrl+S 立即插话"
                 }
                 QueuedMode::Queue => "生成中：Enter 加入待发队列 · Ctrl+S 立即插话",
             }

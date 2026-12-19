@@ -14,7 +14,7 @@ pub struct BackgroundTask {
     pub call_id: String,
     /// 对应正文时间线条目 ID（用于侧边栏点击定位）
     pub entry_id: u64,
-    /// 工具名称（如 `run_command`、`invoke_subagent`）
+    /// 工具名称（如 `run_command`、`invoke_subagent`、`schedule`）
     pub name: String,
     /// 单行紧凑展示标题
     pub label: String,
@@ -24,6 +24,14 @@ pub struct BackgroundTask {
     pub started_at: Instant,
     /// 是否已确认为后台运行任务
     pub is_background: bool,
+    /// 是否为定时/周期调度任务（如 `schedule`）
+    pub is_timer: bool,
+    /// 一次性定时器的总等待秒数（来自 `DurationSeconds`）
+    pub timer_duration_secs: Option<u64>,
+    /// 周期定时器的 Cron 表达式（来自 `CronExpression`）
+    pub timer_cron: Option<String>,
+    /// 定时器唤醒提示词摘要（来自 `Prompt`）
+    pub timer_prompt: Option<String>,
 }
 
 impl BackgroundTask {
@@ -33,6 +41,62 @@ impl BackgroundTask {
     /// - 自工具调用启动至今的 `Duration`
     pub fn elapsed(&self) -> Duration {
         self.started_at.elapsed()
+    }
+
+    /// 构造定时器的纯倒计时/等待耗时部分（不含唤醒 `Prompt`，便于在状态行优先展示）。
+    pub fn timer_timing_detail(&self, zh: bool) -> String {
+        let elapsed = self.elapsed().as_secs();
+        if let Some(total) = self.timer_duration_secs {
+            if elapsed < total {
+                let rem = total - elapsed;
+                if zh {
+                    format!(
+                        "剩余 {} / {}",
+                        format_timer_secs(rem),
+                        format_timer_secs(total)
+                    )
+                } else {
+                    format!(
+                        "{} left / {}",
+                        format_timer_secs(rem),
+                        format_timer_secs(total)
+                    )
+                }
+            } else if zh {
+                format!("即将触发 · {}", format_timer_secs(elapsed))
+            } else {
+                format!("firing · {}", format_timer_secs(elapsed))
+            }
+        } else if let Some(cron) = &self.timer_cron {
+            if zh {
+                format!("{cron} · 已等待 {}", format_timer_secs(elapsed))
+            } else {
+                format!("{cron} · {}", format_timer_secs(elapsed))
+            }
+        } else if zh {
+            format!("已等待 {}", format_timer_secs(elapsed))
+        } else {
+            format_timer_secs(elapsed)
+        }
+    }
+
+    /// 返回按列宽截断后的定时器唤醒提示摘要（防止超长 `Prompt` 挤占状态行或铺满整屏）。
+    pub fn timer_prompt_summary(&self, max_cols: u16) -> Option<String> {
+        let prompt = self.timer_prompt.as_deref()?.trim();
+        if prompt.is_empty() || max_cols == 0 {
+            return None;
+        }
+        Some(crate::linebreak::clip(prompt, max_cols))
+    }
+
+    /// 构造定时器的实时倒计时/等待详情文案（供空闲态状态行与单测使用，`Prompt` 自动限宽）。
+    pub fn timer_live_detail(&self, zh: bool) -> String {
+        let mut out = self.timer_timing_detail(zh);
+        if let Some(prompt) = self.timer_prompt_summary(28) {
+            out.push_str(" · ");
+            out.push_str(&prompt);
+        }
+        out
     }
 }
 
@@ -126,8 +190,10 @@ impl BackgroundTracker {
         }
 
         // 2. 更新已有活跃记录，或插入新的活跃工具调用
-        let explicit_bg = is_explicit_background(name, raw_input);
-        let computed_label = build_compact_label(title, name, raw_input);
+        let timer_meta = extract_timer_meta(name, raw_input);
+        let is_timer = timer_meta.is_some();
+        let explicit_bg = is_timer || is_explicit_background(name, raw_input);
+        let computed_label = build_compact_label(title, name, raw_input, timer_meta.as_ref());
         if let Some(existing) = self.active.iter_mut().find(|t| t.call_id == call_id) {
             existing.entry_id = entry_id;
             if let Some(n) = name
@@ -143,6 +209,18 @@ impl BackgroundTracker {
             if let Some(lbl) = computed_label {
                 existing.label = lbl;
             }
+            if let Some(meta) = timer_meta {
+                existing.is_timer = true;
+                if meta.duration_secs.is_some() {
+                    existing.timer_duration_secs = meta.duration_secs;
+                }
+                if meta.cron.is_some() {
+                    existing.timer_cron = meta.cron;
+                }
+                if meta.prompt.is_some() {
+                    existing.timer_prompt = meta.prompt;
+                }
+            }
             if explicit_bg {
                 existing.is_background = true;
             }
@@ -151,6 +229,10 @@ impl BackgroundTracker {
 
         let name_owned = name.unwrap_or("tool").to_string();
         let label = computed_label.unwrap_or_else(|| name_owned.clone());
+        let (timer_duration_secs, timer_cron, timer_prompt) = match timer_meta {
+            Some(m) => (m.duration_secs, m.cron, m.prompt),
+            None => (None, None, None),
+        };
         self.active.push(BackgroundTask {
             call_id: call_id.to_string(),
             entry_id,
@@ -159,6 +241,10 @@ impl BackgroundTracker {
             kind: kind.unwrap_or("other").to_string(),
             started_at: Instant::now(),
             is_background: explicit_bg,
+            is_timer,
+            timer_duration_secs,
+            timer_cron,
+            timer_prompt,
         });
         None
     }
@@ -231,6 +317,70 @@ impl BackgroundTracker {
     pub fn has_foreground_tool(&self) -> bool {
         self.active.iter().any(|t| !t.is_background)
     }
+
+    /// 判断指定 `call_id` 是否已被识别为正在运行的后台任务（用于避免后台心跳更新误触发异步生成态）。
+    pub fn is_tracked_background(&self, call_id: &str) -> bool {
+        self.active
+            .iter()
+            .any(|t| t.call_id == call_id && t.is_background)
+    }
+}
+
+/// 判断工具名称是否为定时/周期调度工具（如 `schedule`）。
+pub fn is_schedule_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "schedule" || lower.ends_with(":schedule") || lower.contains("schedule")
+}
+
+struct TimerMeta {
+    duration_secs: Option<u64>,
+    cron: Option<String>,
+    prompt: Option<String>,
+}
+
+fn extract_timer_meta(name: Option<&str>, raw_input: Option<&Value>) -> Option<TimerMeta> {
+    let by_name = name.is_some_and(is_schedule_tool_name);
+    let duration_secs = raw_input.and_then(|v| {
+        v.get("DurationSeconds")
+            .or_else(|| v.get("duration_seconds"))
+            .and_then(|n| n.as_u64().or_else(|| n.as_i64().and_then(|i| u64::try_from(i).ok())))
+    });
+    let cron = raw_input
+        .and_then(|v| {
+            v.get("CronExpression")
+                .or_else(|| v.get("cron_expression"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if !by_name && duration_secs.is_none() && cron.is_none() {
+        return None;
+    }
+    let prompt = raw_input
+        .and_then(|v| v.get("Prompt").or_else(|| v.get("prompt")).and_then(Value::as_str))
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty());
+    Some(TimerMeta {
+        duration_secs,
+        cron,
+        prompt,
+    })
+}
+
+fn format_timer_secs(total_secs: u64) -> String {
+    if total_secs < 60 {
+        format!("{total_secs}s")
+    } else if total_secs < 3600 {
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m {secs:02}s")
+    } else {
+        let hours = total_secs / 3600;
+        let mins = (total_secs % 3600) / 60;
+        let secs = total_secs % 60;
+        format!("{hours}h {mins:02}m {secs:02}s")
+    }
 }
 
 /// 判断工具状态是否属于终态。
@@ -291,12 +441,26 @@ fn is_backgroundable_tool(kind: &str, name: &str) -> bool {
         || lower.contains("task")
 }
 
-/// 提取单行紧凑任务标题（优先取 `toolSummary` / 标题 / 命令行，并折叠换行与多余空白）。
+/// 提取单行紧凑任务标题（优先取定时器结构化参数、`toolSummary` / 标题 / 命令行，并折叠换行与多余空白）。
 fn build_compact_label(
     title: Option<&str>,
     name: Option<&str>,
     raw_input: Option<&Value>,
+    timer_meta: Option<&TimerMeta>,
 ) -> Option<String> {
+    if let Some(meta) = timer_meta {
+        let head = if let Some(secs) = meta.duration_secs {
+            format!("定时 {}", format_timer_secs(secs))
+        } else if let Some(cron) = &meta.cron {
+            format!("Cron {cron}")
+        } else {
+            "定时任务".to_string()
+        };
+        return Some(match &meta.prompt {
+            Some(p) if !p.is_empty() => format!("{head} · {p}"),
+            _ => head,
+        });
+    }
     let raw = raw_input
         .and_then(|v| {
             v.get("toolSummary")
@@ -486,5 +650,41 @@ mod tests {
         );
         assert!(finished.is_none());
         assert_eq!(tracker.running_count(), 0);
+    }
+
+    #[test]
+    fn schedule_timer_extracts_duration_cron_and_live_detail() {
+        let mut tracker = BackgroundTracker::default();
+        tracker.on_tool_event(
+            "c_timer",
+            50,
+            Some("schedule"),
+            Some("Run schedule"),
+            Some("other"),
+            Some("in_progress"),
+            Some(&json!({ "DurationSeconds": 90, "Prompt": "检查构建状态" })),
+        );
+        let tasks = tracker.running_tasks();
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].is_timer);
+        assert_eq!(tasks[0].timer_duration_secs, Some(90));
+        assert_eq!(tasks[0].label, "定时 1m 30s · 检查构建状态");
+        let detail = tasks[0].timer_live_detail(true);
+        assert!(detail.contains("剩余") && detail.contains("1m 30s") && detail.contains("检查构建状态"));
+
+        tracker.on_tool_event(
+            "c_cron",
+            51,
+            Some("schedule"),
+            Some("Run schedule"),
+            Some("other"),
+            Some("in_progress"),
+            Some(&json!({ "CronExpression": "*/5 * * * *", "Prompt": "巡检" })),
+        );
+        let tasks = tracker.running_tasks();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[1].timer_cron.as_deref(), Some("*/5 * * * *"));
+        assert_eq!(tasks[1].label, "Cron */5 * * * * · 巡检");
+        assert!(tasks[1].timer_live_detail(true).contains("*/5 * * * *"));
     }
 }

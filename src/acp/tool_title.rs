@@ -393,6 +393,39 @@ fn normalize_switch_mode_title(raw: &str, name: &str, raw_input: Option<&Value>)
 }
 
 fn normalize_other_title(raw: &str, name: &str, raw_input: Option<&Value>) -> String {
+    if crate::background::is_schedule_tool_name(name)
+        && let Some(inp) = raw_input
+    {
+        let timing = inp
+            .get("DurationSeconds")
+            .or_else(|| inp.get("duration_seconds"))
+            .and_then(|n| {
+                n.as_u64()
+                    .or_else(|| n.as_i64().and_then(|i| u64::try_from(i).ok()))
+            })
+            .map(|secs| {
+                if secs < 60 {
+                    format!("{secs}s")
+                } else if secs < 3600 {
+                    format!("{}m {:02}s", secs / 60, secs % 60)
+                } else {
+                    format!("{}h {:02}m {:02}s", secs / 3600, (secs % 3600) / 60, secs % 60)
+                }
+            })
+            .or_else(|| {
+                first_nonempty_str(inp, &["CronExpression", "cron_expression"]).map(String::from)
+            });
+        let prompt = first_nonempty_str(inp, &["Prompt", "prompt"]).map(|s| {
+            let compact = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            crate::linebreak::clip(&compact, 48)
+        });
+        match (timing, prompt) {
+            (Some(t), Some(p)) if !p.is_empty() => return format!("{t} · {p}"),
+            (Some(t), _) => return t,
+            (None, Some(p)) if !p.is_empty() => return p,
+            _ => {}
+        }
+    }
     if name == "kill_shell" {
         if let Some(inp) = raw_input
             && let Some(id) = first_nonempty_str(inp, &["shell_id", "bash_id", "task_id", "id"])

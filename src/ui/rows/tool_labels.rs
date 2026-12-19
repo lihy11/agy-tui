@@ -102,6 +102,7 @@ impl ToolLabelStyle {
                 _ if lower == "ask_question" || lower == "askuserquestion" => "提问",
                 _ if lower == "kill_shell" || lower == "killshell" => "终止进程",
                 _ if lower == "bash_output" || lower == "bashoutput" => "终端输出",
+                _ if crate::background::is_schedule_tool_name(name) => "定时",
                 _ if crate::acp::tool_norm::is_placeholder_name(name) => "工具",
                 _ => name,
             },
@@ -213,6 +214,13 @@ impl ToolLabelStyle {
                             "Stopping"
                         } else {
                             "Stopped"
+                        }
+                    }
+                    _ if crate::background::is_schedule_tool_name(name) => {
+                        if in_progress {
+                            "Scheduling"
+                        } else {
+                            "Scheduled"
                         }
                     }
                     _ if lower == "bash_output" || lower == "bashoutput" => {
@@ -464,6 +472,7 @@ impl ToolLabelStyle {
             (Self::Zh, WorkStatusKind::Thinking) => "思考中",
             (Self::Zh, WorkStatusKind::Generating) => "正在生成",
             (Self::Zh, WorkStatusKind::Waiting) => "等待响应",
+            (Self::Zh, WorkStatusKind::WaitingTimer) => "等待定时触发",
             (Self::Zh, WorkStatusKind::Compacting) => "压缩上下文",
             (Self::Zh, WorkStatusKind::Editing) => "正在编辑",
             (Self::Zh, WorkStatusKind::Reading) => "正在读取",
@@ -474,6 +483,7 @@ impl ToolLabelStyle {
             (Self::Semantic, WorkStatusKind::Thinking) => "Thinking",
             (Self::Semantic, WorkStatusKind::Generating) => "Generating",
             (Self::Semantic, WorkStatusKind::Waiting) => "Waiting",
+            (Self::Semantic, WorkStatusKind::WaitingTimer) => "Waiting for timer",
             (Self::Semantic, WorkStatusKind::Compacting) => "Compacting",
             (Self::Semantic, WorkStatusKind::Editing) => "Editing",
             (Self::Semantic, WorkStatusKind::Reading) => "Reading",
@@ -491,6 +501,7 @@ pub enum WorkStatusKind {
     Thinking,
     Generating,
     Waiting,
+    WaitingTimer,
     Compacting,
     Editing,
     Reading,

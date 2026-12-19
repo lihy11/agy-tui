@@ -585,6 +585,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
                 queued_count: view.queued_count,
                 queued_head_preview: view.queued_head_preview,
                 busy: view.busy,
+                waiting_timer: pulse_line::active_waiting_timer(view).is_some(),
             },
         )
     };
