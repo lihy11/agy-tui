@@ -244,6 +244,8 @@ async fn main() -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    // 静音进程级 stderr（防止 ratex-unicode-font 等第三方库直接 eprintln! 冲毁 TUI 备用屏）
+    silence_stderr();
     // 在开启鼠标/键盘增强协议与后台输入线程前完成一次有界终端图形能力探测（兼容 Herdr 等封装终端的 Kitty Graphics），
     // 并保留探测窗口内用户提前输入的普通事件交给主循环回放。
     let initial_events = term_image::probe::initialize_terminal_graphics();
@@ -773,6 +775,7 @@ fn restore_terminal() -> Result<()> {
     )?;
     let _ = stdout.flush();
     disable_raw_mode()?;
+    restore_stderr();
     Ok(())
 }
 
@@ -786,12 +789,115 @@ fn resume_terminal(mouse_capture: bool) -> Result<()> {
         EnableFocusChange,
         cursor::SetCursorStyle::BlinkingBar
     )?;
+    silence_stderr();
     if mouse_capture {
         execute!(stdout, EnableMouseCapture)?;
     }
     keyboard::enable(&mut stdout);
     Ok(())
 }
+
+/// 备用屏激活期间重定向进程级 `stderr` 到空设备，彻底拦截第三方渲染库（如 `ratex-unicode-font`）的裸 `eprintln!` 日志。
+#[cfg(unix)]
+static SAVED_STDERR_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+fn silence_stderr() {
+    use std::os::unix::io::AsRawFd;
+
+    if SAVED_STDERR_FD.load(Ordering::Acquire) >= 0 {
+        return;
+    }
+    let Ok(devnull) = std::fs::OpenOptions::new().write(true).open("/dev/null") else {
+        return;
+    };
+    let saved = unsafe { libc::dup(libc::STDERR_FILENO) };
+    if saved < 0 {
+        return;
+    }
+    unsafe {
+        libc::fcntl(saved, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    if SAVED_STDERR_FD
+        .compare_exchange(-1, saved, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        unsafe {
+            libc::close(saved);
+        }
+        return;
+    }
+    let _ = io::stderr().flush();
+    unsafe {
+        libc::dup2(devnull.as_raw_fd(), libc::STDERR_FILENO);
+    }
+}
+
+#[cfg(unix)]
+fn restore_stderr() {
+    let saved = SAVED_STDERR_FD.swap(-1, Ordering::AcqRel);
+    if saved < 0 {
+        return;
+    }
+    let _ = io::stderr().flush();
+    unsafe {
+        libc::dup2(saved, libc::STDERR_FILENO);
+        libc::close(saved);
+    }
+}
+
+#[cfg(windows)]
+static SAVED_STDERR_HANDLE: std::sync::OnceLock<std::sync::Mutex<Option<(usize, std::fs::File)>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn silence_stderr() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
+
+    let lock = SAVED_STDERR_HANDLE.get_or_init(|| std::sync::Mutex::new(None));
+    let Ok(mut guard) = lock.lock() else {
+        return;
+    };
+    if guard.is_some() {
+        return;
+    }
+    let Ok(nul) = std::fs::OpenOptions::new().write(true).open("NUL") else {
+        return;
+    };
+    let orig = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if orig.is_null() {
+        return;
+    }
+    let _ = io::stderr().flush();
+    if unsafe { SetStdHandle(STD_ERROR_HANDLE, nul.as_raw_handle()) } != 0 {
+        *guard = Some((orig as usize, nul));
+    }
+}
+
+#[cfg(windows)]
+fn restore_stderr() {
+    use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
+
+    let Some(lock) = SAVED_STDERR_HANDLE.get() else {
+        return;
+    };
+    let Ok(mut guard) = lock.lock() else {
+        return;
+    };
+    if let Some((orig, _nul)) = guard.take() {
+        let _ = io::stderr().flush();
+        unsafe {
+            SetStdHandle(STD_ERROR_HANDLE, orig as *mut std::ffi::c_void);
+        }
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn silence_stderr() {}
+
+#[cfg(all(not(unix), not(windows)))]
+fn restore_stderr() {}
 
 fn parse_command(raw: &str) -> (String, Vec<String>) {
     let mut parts = Vec::new();
