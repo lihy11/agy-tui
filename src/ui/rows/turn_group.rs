@@ -18,16 +18,16 @@ use super::read_preview::is_read_tool_call;
 use super::{MdCache, RenderRow, RowAction, RowCopyMeta, SPINNER, ToolLabelStyle};
 
 /// 判断已完成轮次中先于最终回复的条目是否属于应常驻可见的「对话/通知层」条目
-/// （用户提问、中途插话、系统通知、向用户发起的交互式提问卡片）。
+/// （用户提问、中途插话、模型的所有正文回复、系统通知、向用户发起的交互式提问卡片）。
 pub(super) fn is_turn_dialogue_entry(entry: &Entry) -> bool {
     match &entry.kind {
-        EntryKind::User { .. } | EntryKind::Notice { .. } => true,
+        EntryKind::User { .. } | EntryKind::Assistant { .. } | EntryKind::Notice { .. } => true,
         EntryKind::Tool { name, kind, .. } => crate::transcript::is_question_tool(name, kind),
         _ => false,
     }
 }
 
-/// 判断已完成轮次中先于最终回复的条目是否属于可收起进 `✓ 过程` 的中间执行过程条目。
+/// 判断已完成轮次中先于最终回复的条目是否属于可收起进 `✓ 过程` 的中间执行过程条目（仅限思考、工具与待办）。
 pub(super) fn is_turn_process_entry(entry: &Entry) -> bool {
     !is_turn_dialogue_entry(entry)
 }
@@ -35,13 +35,11 @@ pub(super) fn is_turn_process_entry(entry: &Entry) -> bool {
 /// 判断一个已完成轮次（`pre_done = &entries[turn_start .. done_idx]`）是否应启用整轮过程折叠。
 ///
 /// 规则：
-/// - 只要包含至少 1 次普通工具调用、或至少 2 段思考（例如中途插话触发多段思考）、
-///   或存在先于最终结论的中间过渡回复，即折叠为单行 `✓ 过程 · ... ▸`；
+/// - 只要包含至少 1 次普通工具调用、或至少 2 段思考（例如中途插话或异步唤醒触发多段思考），即折叠为单行 `✓ 过程 · ... ▸`；
 /// - 若整轮仅有 1 段纯思考且无任何工具调用（已自动收起为带速览的 `◇ 思考 · ... ▸` 单行），则无需再套一层过程外壳。
 pub(super) fn should_fold_completed_turn(pre_done: &[Entry]) -> bool {
     let mut thought_count = 0usize;
     let mut tool_count = 0usize;
-    let mut intermediate_assistant_count = 0usize;
 
     for entry in pre_done {
         if is_turn_dialogue_entry(entry) {
@@ -61,14 +59,11 @@ pub(super) fn should_fold_completed_turn(pre_done: &[Entry]) -> bool {
                 }
                 tool_count += 1;
             }
-            EntryKind::Assistant { .. } if !entry.text.trim().is_empty() => {
-                intermediate_assistant_count += 1;
-            }
             _ => {}
         }
     }
 
-    tool_count >= 1 || thought_count >= 2 || intermediate_assistant_count >= 1
+    tool_count >= 1 || thought_count >= 2
 }
 
 /// 单个已完成轮次内的执行过程汇总统计。
@@ -88,7 +83,6 @@ struct TurnProcessStats {
     subagent_count: usize,
     other_tool_count: usize,
     plan_counts: Option<(usize, usize)>,
-    intermediate_assistant_count: usize,
 }
 
 impl TurnProcessStats {
@@ -109,7 +103,6 @@ impl TurnProcessStats {
         let mut subagent_count = 0usize;
         let mut other_tool_count = 0usize;
         let mut plan_counts = None;
-        let mut intermediate_assistant_count = 0usize;
 
         for entry in process_entries {
             match &entry.kind {
@@ -127,11 +120,6 @@ impl TurnProcessStats {
                     if !items.is_empty() {
                         let counts = crate::todo::count_items(items);
                         plan_counts = Some((counts.completed, counts.total));
-                    }
-                }
-                EntryKind::Assistant { .. } => {
-                    if !entry.text.trim().is_empty() {
-                        intermediate_assistant_count += 1;
                     }
                 }
                 EntryKind::Tool {
@@ -203,7 +191,6 @@ impl TurnProcessStats {
             subagent_count,
             other_tool_count,
             plan_counts,
-            intermediate_assistant_count,
         }
     }
 }
@@ -325,14 +312,6 @@ pub(super) fn build_turn_group_row(
         let text = match tool_labels {
             ToolLabelStyle::Zh => format!("待办 {done}/{total}"),
             ToolLabelStyle::Semantic => format!("Todos {done}/{total}"),
-        };
-        segments.push(vec![Span::styled(text, theme::dim())]);
-    }
-
-    if segments.is_empty() && stats.intermediate_assistant_count > 0 {
-        let text = match tool_labels {
-            ToolLabelStyle::Zh => format!("说明 {}", stats.intermediate_assistant_count),
-            ToolLabelStyle::Semantic => format!("Notes {}", stats.intermediate_assistant_count),
         };
         segments.push(vec![Span::styled(text, theme::dim())]);
     }
@@ -708,6 +687,92 @@ mod tests {
         assert!(
             !screen.contains("读取 · lib.rs") && !screen.contains("编辑 · src/lib.rs"),
             "historical tools must be folded by default on session load:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn all_intermediate_assistant_messages_stay_visible_while_only_thoughts_and_tools_fold() {
+        theme::init(ThemePreset::CatppuccinMocha, true);
+        let mut app = App::new(None, "/tmp/agy-tui".into(), None, false, false);
+        app.connecting = false;
+        app.busy = true;
+
+        // 1. 用户设置 30 秒定时器，模型调用 schedule 并给出简短回复
+        app.transcript
+            .push_user("设置一个 30 秒定时器，触发后提醒我喝水".into(), Vec::new());
+        app.transcript.append_thought("先创建 30 秒定时器");
+        app.transcript.finish_open_thoughts();
+        app.transcript.upsert_tool(
+            "t_sched_1".into(),
+            Some("schedule".into()),
+            Some("30s timer".into()),
+            Some("execute".into()),
+            Some("completed".into()),
+            Some(serde_json::json!({
+                "DurationSeconds": 30,
+                "Prompt": "30秒到了，请提醒用户喝水"
+            })),
+            Some("scheduled".into()),
+            Vec::new(),
+        );
+        app.transcript
+            .append_assistant("已启动 30 秒定时器，倒计时结束后我会提醒你！");
+
+        // 2. 定时器等待期间用户中途追问，模型进行回答（无论长短）并继续工具调用
+        app.transcript
+            .push_user("等待期间顺便给我讲讲 Rust 所有权的核心规则".into(), Vec::new());
+        app.transcript.append_thought("用户中途追问 Rust 所有权规则，直接解答");
+        app.transcript.finish_open_thoughts();
+        app.transcript
+            .append_assistant("Rust 中的每个值都有唯一的所有者，当所有者离开作用域时值会被自动释放。");
+        app.transcript.upsert_tool(
+            "t_read_note".into(),
+            Some("read_file".into()),
+            Some("src/lib.rs".into()),
+            Some("read".into()),
+            Some("completed".into()),
+            Some(serde_json::json!({ "Path": "src/lib.rs" })),
+            Some("1: pub fn ok() {}".into()),
+            Vec::new(),
+        );
+
+        // 3. 随后 30 秒定时器触发，模型经过思考后给出最终提醒并结束整个任务
+        app.transcript.append_thought("30 秒定时器已触发，向用户发送喝水提醒");
+        app.transcript.finish_open_thoughts();
+        app.transcript
+            .append_assistant("⏰ 30 秒时间到啦，记得喝水！");
+        app.transcript
+            .finish_turn("Gemini 4 Argon (High)", "end_turn", None);
+        app.busy = false;
+
+        let mut term = Terminal::new(TestBackend::new(100, 36)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let screen = read_screen(&term);
+
+        // 4. 任务结束后，所有 Assistant 正文回答必须完整保留，只有思考与工具被折叠进「✓ 过程」
+        assert!(
+            screen.contains("已启动 30 秒定时器，倒计时结束后我会提醒你！"),
+            "initial assistant reply must remain visible:\n{screen}"
+        );
+        assert!(
+            screen.contains("等待期间顺便给我讲讲 Rust 所有权的核心规则"),
+            "mid-turn user follow-up must remain visible:\n{screen}"
+        );
+        assert!(
+            screen.contains("Rust 中的每个值都有唯一的所有者"),
+            "mid-turn assistant answer must never be folded into process row:\n{screen}"
+        );
+        assert!(
+            !screen.contains("读取 · lib.rs"),
+            "tool calls must be folded into process row:\n{screen}"
+        );
+        assert!(
+            screen.contains("✓ 过程 · 思考 2 次 · 读取 1 ▸"),
+            "thoughts and tools must fold into process summary row:\n{screen}"
+        );
+        assert!(
+            screen.contains("⏰ 30 秒时间到啦，记得喝水！"),
+            "final timer completion answer must remain visible:\n{screen}"
         );
     }
 }
